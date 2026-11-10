@@ -1,0 +1,444 @@
+"""
+115网盘API客户端封装
+支持扫码登录、Cookie登录、转存、分享、审核检查等功能
+"""
+import re
+import time
+import json
+import base64
+import hashlib
+import logging
+from typing import Optional, Dict, Any, List, Tuple
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+import httpx
+import qrcode
+from io import BytesIO
+
+from config import COOKIE_FILE, USER_AGENT
+
+logger = logging.getLogger(__name__)
+
+
+class P115Client:
+    """115网盘客户端"""
+    
+    BASE_URL = "https://webapi.115.com"
+    PRO_API_URL = "https://proapi.115.com"
+    
+    def __init__(self, cookies: Optional[str] = None):
+        self.cookies = cookies or ""
+        self.client = httpx.Client(
+            headers={
+                "User-Agent": USER_AGENT,
+                "Cookie": self.cookies,
+                # 115 部分接口（如 share/snap）缺少 Referer 会返回 405
+                "Referer": "https://115.com/",
+            },
+            timeout=30.0
+        )
+    
+    def save_cookies(self):
+        """保存cookies到文件"""
+        COOKIE_FILE.write_text(self.cookies)
+    
+    @classmethod
+    def load_cookies(cls) -> Optional[str]:
+        """从文件加载cookies"""
+        if COOKIE_FILE.exists():
+            return COOKIE_FILE.read_text()
+        return None
+    
+    def get_qrcode_token(self) -> Dict[str, Any]:
+        """获取登录二维码token"""
+        url = "https://qrcodeapi.115.com/api/1.0/web/1.0/token/"
+        resp = self.client.get(url)
+        return resp.json()
+    
+    def get_qrcode_image(self, token: str) -> bytes:
+        """获取二维码图片"""
+        url = f"https://qrcodeapi.115.com/api/1.0/web/1.0/qrcode?uid={token}"
+        resp = self.client.get(url)
+        return resp.content
+    
+    def check_qrcode_status(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """检查二维码状态（长轮询接口，约30秒超时返回）
+
+        :param payload: get_qrcode_token 返回的完整 data，包含 uid/time/sign
+        返回示例：
+            等待扫码: {"state": 1, "code": 0, "data": {}}
+            已扫码:   {"state": 1, "status": 1, ...}
+            已确认:   {"state": 1, "status": 2, ...}
+        """
+        url = "https://qrcodeapi.115.com/get/status/"
+        try:
+            resp = self.client.get(url, params=payload, timeout=40.0)
+            return resp.json()
+        except httpx.TimeoutException:
+            # 长轮询超时视为仍在等待
+            return {"state": 1, "status": 0}
+
+    def login_by_qrcode(self, uid: str) -> Dict[str, Any]:
+        """通过二维码登录（需先在手机上扫码确认）
+
+        :param uid: 二维码 token（get_qrcode_token 返回的 data.uid）
+        """
+        url = "https://qrcodeapi.115.com/app/1.0/alipaymini/1.0/login/qrcode/"
+        resp = self.client.post(url, data={"account": uid}, timeout=40.0)
+
+        # 防御：参数错误时 115 可能返回 HTML 错误页（HTTP 200）
+        text = resp.text
+        if not text or text.lstrip()[:1] == "<":
+            return {"state": False, "message": "登录接口返回异常（HTML错误页）"}
+
+        try:
+            result = resp.json()
+        except ValueError:
+            return {"state": False, "message": "登录接口返回非JSON内容"}
+
+        if result.get("state"):
+            # 提取cookies
+            cookie_data = result.get("data", {}).get("cookie", {})
+            # 校验关键凭据：UID/CID/SEID 三者缺一不可，避免存入半套废会话
+            missing = [k for k in ("UID", "CID", "SEID") if not cookie_data.get(k)]
+            if missing:
+                return {"state": False, "message": f"返回的Cookie缺少关键字段: {','.join(missing)}"}
+            cookies = []
+            for key, value in cookie_data.items():
+                cookies.append(f"{key}={value}")
+            self.cookies = "; ".join(cookies)
+            self.client.headers["Cookie"] = self.cookies
+            self.save_cookies()
+
+        return result
+    
+    def login_by_cookie(self, cookies: str):
+        """通过Cookie登录"""
+        self.cookies = cookies
+        self.client.headers["Cookie"] = cookies
+        self.save_cookies()
+    
+    def check_login(self) -> bool:
+        """检查登录状态"""
+        try:
+            url = f"{self.BASE_URL}/user/setting"
+            resp = self.client.get(url)
+            data = resp.json()
+            return data.get("state", False)
+        except Exception:
+            return False
+    
+    def get_user_info(self) -> Dict[str, Any]:
+        """获取用户信息"""
+        url = f"{self.BASE_URL}/user/setting"
+        resp = self.client.get(url)
+        return resp.json()
+    
+    def parse_share_link(self, link: str) -> Tuple[Optional[str], Optional[str]]:
+        """解析分享链接，返回(share_code, receive_code)"""
+        # 匹配各种格式的115分享链接
+        patterns = [
+            r'https?://115\.com/s/([a-zA-Z0-9]+)(?:\?password=([a-zA-Z0-9]+))?',
+            r'https?://115\.com/lb/([a-zA-Z0-9]+)',
+            r'share_code=([a-zA-Z0-9]+).*?receive_code=([a-zA-Z0-9]+)',
+        ]
+        
+        for pattern in patterns:
+            match = re.search(pattern, link)
+            if match:
+                if len(match.groups()) == 2:
+                    return match.group(1), match.group(2)
+                elif len(match.groups()) == 1:
+                    return match.group(1), None
+        
+        return None, None
+    
+    def get_share_info(self, share_code: str, receive_code: Optional[str] = None) -> Dict[str, Any]:
+        """获取分享链接信息。
+
+        2026-09-25 实测：webapi.115.com/share/snap 被 WAF 风控拦截（405 + HTML 验证页，
+        GET/POST 均如此，downurl 不受影响），改用 app 端
+        proapi.115.com/android/2.0/share/snap —— 结构兼容（data.list/shareinfo），
+        但字段名不同（fn/fs/sha1），此处归一化为旧结构（n/s/sha）供上层统一使用。
+        """
+        params = {
+            "share_code": share_code,
+            "receive_code": receive_code or "",
+            "cid": "0",
+            "offset": "0",
+            "limit": "115",
+        }
+        # ① app 端点（当前可用）
+        try:
+            resp = self.client.get(f"{self.PRO_API_URL}/android/2.0/share/snap", params=params)
+            d = resp.json()
+            if d.get("state"):
+                for f in (d.get("data") or {}).get("list") or []:
+                    if isinstance(f, dict):
+                        f.setdefault("n", f.get("fn"))
+                        f.setdefault("s", f.get("fs"))
+                        if f.get("sha1") and not f.get("sha"):
+                            f["sha"] = f["sha1"]
+                return d
+            if d.get("error"):
+                # 分享失效等业务错误：结构完整，回传给上层拿 error 文案
+                return d
+        except (httpx.HTTPError, ValueError) as e:
+            logger.warning(f"android share/snap 请求失败，回退 webapi 端点: {e}")
+        # ② 回退旧 webapi 端点（可能被风控 405 返回 HTML）
+        resp = self.client.get(f"{self.BASE_URL}/share/snap", params=params)
+        try:
+            return resp.json()
+        except ValueError:
+            raise RuntimeError("115 分享信息接口被风控拦截，请稍后重试或重新登录 115")
+    
+    def save_share_files(
+        self, 
+        share_code: str, 
+        receive_code: str, 
+        file_ids: List[str],
+        target_cid: str = "0"
+    ) -> Dict[str, Any]:
+        """转存分享文件"""
+        url = f"{self.BASE_URL}/share/receive"
+        data = {
+            "share_code": share_code,
+            "receive_code": receive_code,
+            "file_id": ",".join(file_ids),
+            "cid": target_cid,
+            "userfile_repeat": "1"  # 自动重命名
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+    
+    def get_file_info(self, file_id: str) -> Dict[str, Any]:
+        """获取文件信息"""
+        url = f"{self.BASE_URL}/files/file"
+        params = {"file_id": file_id}
+        resp = self.client.get(url, params=params)
+        return resp.json()
+    
+    def create_share(self, file_ids: List[str], share_duration: int = -1) -> Dict[str, Any]:
+        """创建分享链接（share_duration=-1 为长期有效）"""
+        url = f"{self.BASE_URL}/share/send"
+        data = {
+            "file_ids": ",".join(file_ids),
+            "ignore_warn": "1",
+            "is_asc": "1",
+            "order": "file_name",
+            "share_duration": share_duration
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+
+    def update_share(
+        self,
+        share_code: str,
+        receive_code: Optional[str] = None,
+        share_duration: Optional[int] = None,
+        auto_fill_recvcode: Optional[int] = None,
+        action: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """变更分享配置（长期有效、访问密码、自动填充口令、取消分享）
+
+        :param share_code: 分享码
+        :param receive_code: 访问密码（提取码）
+        :param share_duration: 分享天数，-1 表示长期有效
+        :param auto_fill_recvcode: 1 表示分享链接自动填充口令
+        :param action: "cancel" 取消分享，"delete" 删除分享
+        """
+        url = f"{self.BASE_URL}/share/updateshare"
+        data = {"share_code": share_code}
+        if receive_code is not None:
+            data["receive_code"] = receive_code
+        if share_duration is not None:
+            data["share_duration"] = share_duration
+        if auto_fill_recvcode is not None:
+            data["auto_fill_recvcode"] = auto_fill_recvcode
+        if action is not None:
+            data["action"] = action
+        resp = self.client.post(url, data=data)
+        return resp.json()
+
+    def cancel_share(self, share_code: str) -> Dict[str, Any]:
+        """取消分享"""
+        return self.update_share(share_code, action="cancel")
+    
+    def check_share_audit(self, share_code: str) -> Dict[str, Any]:
+        """检查分享审核状态"""
+        url = f"{self.BASE_URL}/share/shareinfo"
+        params = {"share_code": share_code}
+        resp = self.client.get(url, params=params)
+        return resp.json()
+    
+    def delete_files(self, file_ids: List[str]) -> Dict[str, Any]:
+        """删除文件"""
+        url = f"{self.BASE_URL}/rb/delete"
+        data = {
+            "fid[]": file_ids,
+            "ignore_warn": "1"
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+    
+    def get_file_play_url(self, pickcode: str) -> Dict[str, Any]:
+        """获取文件播放地址（web 端旧通道，部分账号/体积受限）"""
+        url = f"{self.PRO_API_URL}/app/chrome/downurl"
+        data = {
+            "method": "GetDownUrl",
+            "pickcode": pickcode
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+
+    def _user_id(self) -> str:
+        """从 Cookie 的 UID 段解析数字 user_id（UID=12345_A1_...）"""
+        m = re.search(r"UID=(\d+)", self.cookies or "")
+        return m.group(1) if m else ""
+
+    def get_video_stream_url(self, pickcode: str) -> Dict[str, Any]:
+        """取播放直链（多端点兜底，2026-09 实测协议）：
+
+        ① web 端 POST proapi.115.com/app/chrome/downurl（老端点，部分账号仍可用）
+        ② 失败则走 app 端 POST proapi.115.com/android/2.0/ufile/download，
+           body 必须 m115 RSA 加密 {"pick_code":..,"user_id":..}，响应 data 也是密文。
+           注意端点是 **download** 不是 downurl（downurl 已下线，恒 404 errno 980006）。
+
+        返回 {"url": 直链, "endpoint": "web"|"m115"}；全部失败抛 RuntimeError。
+        """
+        # ① web 老通道
+        try:
+            r = self.get_file_play_url(pickcode)
+            if r.get("state"):
+                url = self._extract_url_from_downurl(r)
+                if url:
+                    return {"url": url, "endpoint": "web"}
+        except Exception:
+            pass
+
+        # ② m115 加密通道
+        from m115_crypto import m115_encrypt, m115_decrypt
+        payload = {"pick_code": str(pickcode), "user_id": int(self._user_id() or 0)}
+        enc = m115_encrypt(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
+        resp = self.client.post(
+            f"{self.PRO_API_URL}/android/2.0/ufile/download",
+            data={"data": enc},
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError(f"115 取直链失败：非 JSON 响应（HTTP {resp.status_code}）")
+        if not data.get("state"):
+            err = (data.get("error") or data.get("msg") or "").strip()
+            raise RuntimeError(f"115 取直链失败（m115 通道）：{err or data.get('errno') or '未知错误'}")
+        raw = data.get("data")
+        obj: Dict[str, Any] = {}
+        if isinstance(raw, str) and raw:
+            try:
+                obj = json.loads(m115_decrypt(raw).decode("utf-8", "replace"))
+            except Exception:
+                obj = {}
+        elif isinstance(raw, dict):
+            obj = raw
+        url = ""
+        u = obj.get("url")
+        url = u.get("url") if isinstance(u, dict) else str(u or "")
+        if not url:
+            url = str(obj.get("redirect_url") or obj.get("download_url") or "")
+        if not url:
+            raise RuntimeError("115 未返回播放地址（接口响应正常但无 url）")
+        return {"url": url, "endpoint": "m115"}
+
+    @staticmethod
+    def _extract_url_from_downurl(result: Dict[str, Any]) -> str:
+        """从 downurl 类响应中尽力提取直链（结构多样）。"""
+        data = result.get("data") or {}
+        if isinstance(data, dict):
+            for v in data.values():
+                if isinstance(v, dict):
+                    u = v.get("url", {})
+                    if isinstance(u, dict) and u.get("url"):
+                        return str(u["url"])
+                    if isinstance(u, str) and u:
+                        return u
+        return ""
+    
+    def create_directory(self, name: str, parent_cid: str = "0") -> Dict[str, Any]:
+        """创建目录"""
+        url = f"{self.BASE_URL}/files/add"
+        data = {
+            "cname": name,
+            "pid": parent_cid
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+    
+    def list_files(self, cid: str = "0", offset: int = 0, limit: int = 100) -> Dict[str, Any]:
+        """列出文件"""
+        url = f"{self.BASE_URL}/files"
+        params = {
+            "cid": cid,
+            "offset": offset,
+            "limit": limit,
+            "show_dir": "1"
+        }
+        resp = self.client.get(url, params=params)
+        return resp.json()
+
+
+def generate_qrcode_base64(image_bytes: bytes) -> str:
+    """将二维码图片转换为base64"""
+    return base64.b64encode(image_bytes).decode()
+
+
+def extract_115_links_from_text(text: str) -> List[Tuple[str, str, str]]:
+    """从文本中提取所有115分享链接
+    返回: [(完整链接, share_code, receive_code), ...]
+    """
+    links = []
+    
+    # 匹配各种格式
+    patterns = [
+        (r'https?://115\.com/s/[a-zA-Z0-9]+(?:\?password=[a-zA-Z0-9]+)?', None),
+        (r'https?://115\.com/lb/[a-zA-Z0-9]+', None),
+        (r'115\.com/s/([a-zA-Z0-9]+)[^\n]*?(?:密码|提取码|receive_code)[：:\s]*([a-zA-Z0-9]+)', None),
+    ]
+    
+    # 先提取完整链接
+    url_pattern = r'https?://(?:115\.com|115cdn\.com|anxia\.com)/s/[a-zA-Z0-9]+(?:\?password=[a-zA-Z0-9]+)?'
+    for match in re.finditer(url_pattern, text):
+        url = match.group(0)
+        
+        # 尝试提取密码
+        # 在链接周围查找密码信息
+        context_start = max(0, match.start() - 50)
+        context_end = min(len(text), match.end() + 50)
+        context = text[context_start:context_end]
+        
+        receive_code = None
+        # 查找密码
+        pwd_patterns = [
+            r'(?:密码|提取码|receive_code|password)[：:\s]*([a-zA-Z0-9]{4,})',
+            r'\?password=([a-zA-Z0-9]+)',
+        ]
+        
+        for pwd_pattern in pwd_patterns:
+            pwd_match = re.search(pwd_pattern, context, re.IGNORECASE)
+            if pwd_match:
+                receive_code = pwd_match.group(1)
+                break
+        
+        # 解析链接
+        share_code_match = re.search(r'/s/([a-zA-Z0-9]+)', url)
+        if share_code_match:
+            share_code = share_code_match.group(1)
+            # 从URL中提取密码
+            if not receive_code:
+                pwd_match = re.search(r'[?&]password=([a-zA-Z0-9]+)', url)
+                if pwd_match:
+                    receive_code = pwd_match.group(1)
+            links.append((url, share_code, receive_code))
+    
+    return links

@@ -1,0 +1,8 @@
+﻿__pycache__/
+*.py[cod]
+*.class
+*.db
+*.sqlite3
+data/
+*.lnk
+.env

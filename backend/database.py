@@ -1,0 +1,555 @@
+"""
+数据库模型 - SQLite
+"""
+import sqlite3
+import json
+import hashlib
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, List, Dict, Any
+from contextlib import contextmanager
+
+from config import DB_PATH
+
+
+def file_fingerprint(file_name: str, file_size: Any) -> str:
+    """计算文件指纹（MD5），用于去重记忆"""
+    return hashlib.md5(f"{file_name}:{file_size}".encode("utf-8")).hexdigest()
+
+
+def init_db():
+    """初始化数据库"""
+    with get_db() as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS share_links (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                original_link TEXT NOT NULL,
+                share_code TEXT,
+                receive_code TEXT,
+                file_name TEXT,
+                file_size INTEGER,
+                file_type TEXT,
+                status TEXT DEFAULT 'pending',
+                saved_file_id TEXT,
+                saved_pickcode TEXT,
+                my_share_code TEXT,
+                my_share_link TEXT,
+                my_receive_code TEXT,
+                file_fp TEXT,
+                file_sha TEXT,
+                audit_status TEXT DEFAULT 'unknown',
+                strm_path TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                notes TEXT
+            )
+        """)
+        
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_type TEXT NOT NULL,
+                status TEXT DEFAULT 'pending',
+                progress INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0,
+                message TEXT,
+                result TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # 迁移：为旧表补充新增列
+        for ddl in (
+            "ALTER TABLE share_links ADD COLUMN my_receive_code TEXT",
+            "ALTER TABLE share_links ADD COLUMN file_fp TEXT",
+            "ALTER TABLE share_links ADD COLUMN file_sha TEXT",
+            # 媒体库 TMDB 刮削字段
+            "ALTER TABLE media_items ADD COLUMN poster_url TEXT",
+            "ALTER TABLE media_items ADD COLUMN overview TEXT",
+            "ALTER TABLE media_items ADD COLUMN rating REAL",
+            "ALTER TABLE media_items ADD COLUMN tmdb_id TEXT",
+        ):
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError:
+                pass  # 列已存在
+
+        # 回填：为旧记录计算文件指纹，保证去重记忆覆盖历史数据
+        rows = conn.execute(
+            "SELECT id, file_name, file_size FROM share_links WHERE file_fp IS NULL OR file_fp = ''"
+        ).fetchall()
+        for row in rows:
+            fp = file_fingerprint(row["file_name"] or "", row["file_size"] or 0)
+            conn.execute(
+                "UPDATE share_links SET file_fp = ? WHERE id = ?", (fp, row["id"])
+            )
+
+        # 指纹索引，加速查重
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_links_fp ON share_links(file_fp)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_links_sha ON share_links(file_sha)")
+        except sqlite3.OperationalError:
+            pass
+
+        # 媒体库表
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS media_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                original_name TEXT,
+                year INTEGER,
+                category TEXT DEFAULT 'movie',
+                season INTEGER,
+                episode INTEGER,
+                source_link_id INTEGER,
+                source_name TEXT,
+                strm_path TEXT,
+                strm_name TEXT,
+                file_size INTEGER,
+                in_library INTEGER DEFAULT 1,
+                identify_source TEXT DEFAULT 'regex',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_media_name ON media_items(name)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_media_cat ON media_items(category)")
+        except sqlite3.OperationalError:
+            pass
+
+        # WebDAV 外部连接表
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS webdav_connections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                username TEXT DEFAULT '',
+                password TEXT DEFAULT '',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+
+@contextmanager
+def get_db():
+    """获取数据库连接"""
+    conn = sqlite3.connect(str(DB_PATH))
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        raise e
+    finally:
+        conn.close()
+
+
+class ShareLinkModel:
+    """分享链接数据模型"""
+    
+    @staticmethod
+    def create(
+        original_link: str,
+        share_code: Optional[str] = None,
+        receive_code: Optional[str] = None,
+        file_name: Optional[str] = None,
+        file_size: Optional[int] = None,
+        file_type: Optional[str] = None,
+        file_fp: Optional[str] = None,
+        file_sha: Optional[str] = None,
+        notes: Optional[str] = None
+    ) -> int:
+        """创建分享链接记录"""
+        with get_db() as conn:
+            cursor = conn.execute("""
+                INSERT INTO share_links
+                (original_link, share_code, receive_code, file_name, file_size, file_type, file_fp, file_sha, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (original_link, share_code, receive_code, file_name, file_size, file_type, file_fp, file_sha, notes))
+            return cursor.lastrowid
+
+    @staticmethod
+    def find_history(file_fp: str, file_sha: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """按文件指纹/SHA1 查找历史处理记录（去重记忆）
+
+        :param file_fp: md5 指纹（文件名:文件大小）
+        :param file_sha: 115 返回的文件 SHA1
+        :return: 最近一条匹配记录，无匹配返回 None
+        """
+        with get_db() as conn:
+            if file_sha:
+                row = conn.execute(
+                    """
+                    SELECT * FROM share_links
+                    WHERE file_fp = ? OR file_sha = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (file_fp, file_sha)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM share_links WHERE file_fp = ? ORDER BY id DESC LIMIT 1",
+                    (file_fp,)
+                ).fetchone()
+            return dict(row) if row else None
+    
+    @staticmethod
+    def update(
+        id: int,
+        status: Optional[str] = None,
+        saved_file_id: Optional[str] = None,
+        saved_pickcode: Optional[str] = None,
+        my_share_code: Optional[str] = None,
+        my_share_link: Optional[str] = None,
+        my_receive_code: Optional[str] = None,
+        audit_status: Optional[str] = None,
+        strm_path: Optional[str] = None,
+        notes: Optional[str] = None
+    ):
+        """更新分享链接记录"""
+        updates = []
+        values = []
+
+        if status is not None:
+            updates.append("status = ?")
+            values.append(status)
+        if saved_file_id is not None:
+            updates.append("saved_file_id = ?")
+            values.append(saved_file_id)
+        if saved_pickcode is not None:
+            updates.append("saved_pickcode = ?")
+            values.append(saved_pickcode)
+        if my_share_code is not None:
+            updates.append("my_share_code = ?")
+            values.append(my_share_code)
+        if my_share_link is not None:
+            updates.append("my_share_link = ?")
+            values.append(my_share_link)
+        if my_receive_code is not None:
+            updates.append("my_receive_code = ?")
+            values.append(my_receive_code)
+        if audit_status is not None:
+            updates.append("audit_status = ?")
+            values.append(audit_status)
+        if strm_path is not None:
+            updates.append("strm_path = ?")
+            values.append(strm_path)
+        if notes is not None:
+            updates.append("notes = ?")
+            values.append(notes)
+        
+        if updates:
+            updates.append("updated_at = CURRENT_TIMESTAMP")
+            values.append(id)
+            
+            with get_db() as conn:
+                conn.execute(f"""
+                    UPDATE share_links 
+                    SET {', '.join(updates)}
+                    WHERE id = ?
+                """, values)
+    
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        """获取单个记录"""
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM share_links WHERE id = ?", (id,)).fetchone()
+            return dict(row) if row else None
+    
+    @staticmethod
+    def list_all(status: Optional[str] = None, limit: int = 100, offset: int = 0) -> List[Dict[str, Any]]:
+        """获取所有记录"""
+        with get_db() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM share_links WHERE status = ? ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (status, limit, offset)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM share_links ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                    (limit, offset)
+                ).fetchall()
+            return [dict(row) for row in rows]
+    
+    @staticmethod
+    def count(status: Optional[str] = None) -> int:
+        """统计记录数"""
+        with get_db() as conn:
+            if status:
+                row = conn.execute(
+                    "SELECT COUNT(*) as count FROM share_links WHERE status = ?",
+                    (status,)
+                ).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) as count FROM share_links").fetchone()
+            return row['count']
+    
+    @staticmethod
+    def delete(id: int):
+        """删除记录"""
+        with get_db() as conn:
+            conn.execute("DELETE FROM share_links WHERE id = ?", (id,))
+    
+    @staticmethod
+    def get_pending_audit() -> List[Dict[str, Any]]:
+        """获取待审核的记录（流程结束后状态为 shared/completed，不能只查 saved）"""
+        with get_db() as conn:
+            rows = conn.execute("""
+                SELECT * FROM share_links
+                WHERE my_share_code IS NOT NULL
+                  AND audit_status IN ('unknown', 'pending')
+                  AND status NOT IN ('canceled', 'failed')
+                ORDER BY created_at ASC
+            """).fetchall()
+            return [dict(row) for row in rows]
+
+
+class TaskModel:
+    """任务模型"""
+    
+    @staticmethod
+    def create(task_type: str, total: int = 0) -> int:
+        """创建任务"""
+        with get_db() as conn:
+            cursor = conn.execute("""
+                INSERT INTO tasks (task_type, total) VALUES (?, ?)
+            """, (task_type, total))
+            return cursor.lastrowid
+    
+    @staticmethod
+    def update(
+        id: int,
+        status: Optional[str] = None,
+        progress: Optional[int] = None,
+        total: Optional[int] = None,
+        message: Optional[str] = None,
+        result: Optional[str] = None
+    ):
+        """更新任务"""
+        updates = []
+        values = []
+        
+        if status is not None:
+            updates.append("status = ?")
+            values.append(status)
+        if progress is not None:
+            updates.append("progress = ?")
+            values.append(progress)
+        if total is not None:
+            updates.append("total = ?")
+            values.append(total)
+        if message is not None:
+            updates.append("message = ?")
+            values.append(message)
+        if result is not None:
+            updates.append("result = ?")
+            values.append(result)
+        
+        if updates:
+            updates.append("updated_at = CURRENT_TIMESTAMP")
+            values.append(id)
+            
+            with get_db() as conn:
+                conn.execute(f"""
+                    UPDATE tasks 
+                    SET {', '.join(updates)}
+                    WHERE id = ?
+                """, values)
+    
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        """获取任务"""
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (id,)).fetchone()
+            return dict(row) if row else None
+    
+    @staticmethod
+    def get_running() -> List[Dict[str, Any]]:
+        """获取运行中的任务"""
+        with get_db() as conn:
+            rows = conn.execute("""
+                SELECT * FROM tasks 
+                WHERE status IN ('running', 'pending')
+                ORDER BY created_at ASC
+            """).fetchall()
+            return [dict(row) for row in rows]
+
+
+class SettingsModel:
+    """设置模型"""
+    
+    @staticmethod
+    def get(key: str, default: Optional[str] = None) -> Optional[str]:
+        """获取设置"""
+        with get_db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+            return row['value'] if row else default
+    
+    @staticmethod
+    def set(key: str, value: str):
+        """设置值"""
+        with get_db() as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO settings (key, value, updated_at)
+                VALUES (?, ?, CURRENT_TIMESTAMP)
+            """, (key, value))
+
+
+class MediaModel:
+    """媒体库模型"""
+
+    @staticmethod
+    def upsert(name: str, category: str, year: Optional[int] = None,
+               season: Optional[int] = None, episode: Optional[int] = None,
+               source_link_id: Optional[int] = None, source_name: Optional[str] = None,
+               strm_path: Optional[str] = None, strm_name: Optional[str] = None,
+               file_size: Optional[int] = None, identify_source: str = "regex") -> int:
+        """按 (name, season, episode, category) 去重入库；已存在则更新。"""
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT id FROM media_items WHERE name=? AND category=? AND IFNULL(season,0)=IFNULL(?,0) AND IFNULL(episode,0)=IFNULL(?,0)",
+                (name, category, season, episode),
+            ).fetchone()
+            if row:
+                conn.execute("""
+                    UPDATE media_items SET original_name=IFNULL(?, original_name),
+                        year=IFNULL(?, year), source_link_id=IFNULL(?, source_link_id),
+                        source_name=IFNULL(?, source_name), strm_path=IFNULL(?, strm_path),
+                        strm_name=IFNULL(?, strm_name), file_size=IFNULL(?, file_size),
+                        identify_source=?, in_library=1, updated_at=CURRENT_TIMESTAMP
+                    WHERE id=?
+                """, (source_name, year, source_link_id, source_name, strm_path,
+                      strm_name, file_size, identify_source, row["id"]))
+                return row["id"]
+            cur = conn.execute("""
+                INSERT INTO media_items
+                (name, original_name, year, category, season, episode, source_link_id,
+                 source_name, strm_path, strm_name, file_size, identify_source)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """, (name, source_name, year, category, season, episode, source_link_id,
+                  source_name, strm_path, strm_name, file_size, identify_source))
+            return cur.lastrowid
+
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM media_items WHERE id=?", (id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def find_by_source_link(link_id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM media_items WHERE source_link_id=? ORDER BY id DESC LIMIT 1",
+                (link_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list_all(category: Optional[str] = None, keyword: Optional[str] = None,
+                 limit: int = 500, offset: int = 0) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM media_items WHERE 1=1"
+        params: List[Any] = []
+        if category:
+            sql += " AND category=?"
+            params.append(category)
+        if keyword:
+            sql += " AND (name LIKE ? OR IFNULL(original_name,'') LIKE ?)"
+            params += [f"%{keyword}%", f"%{keyword}%"]
+        sql += " ORDER BY name ASC LIMIT ? OFFSET ?"
+        params += [limit, offset]
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def count(category: Optional[str] = None) -> int:
+        with get_db() as conn:
+            if category:
+                row = conn.execute("SELECT COUNT(*) c FROM media_items WHERE category=?", (category,)).fetchone()
+            else:
+                row = conn.execute("SELECT COUNT(*) c FROM media_items").fetchone()
+            return row["c"]
+
+    @staticmethod
+    def update(id: int, name: Optional[str] = None, year: Optional[int] = None,
+               category: Optional[str] = None, season: Optional[int] = None,
+               episode: Optional[int] = None, strm_path: Optional[str] = None,
+               strm_name: Optional[str] = None, identify_source: Optional[str] = None,
+               in_library: Optional[int] = None,
+               poster_url: Optional[str] = None, overview: Optional[str] = None,
+               rating: Optional[float] = None, tmdb_id: Optional[str] = None,
+               original_name: Optional[str] = None):
+        updates, values = [], []
+        for col, val in (("name", name), ("year", year), ("category", category),
+                         ("season", season), ("episode", episode), ("strm_path", strm_path),
+                         ("strm_name", strm_name), ("identify_source", identify_source),
+                         ("in_library", in_library),
+                         ("poster_url", poster_url), ("overview", overview),
+                         ("rating", rating), ("tmdb_id", tmdb_id),
+                         ("original_name", original_name)):
+            if val is not None:
+                updates.append(f"{col}=?")
+                values.append(val)
+        if updates:
+            updates.append("updated_at=CURRENT_TIMESTAMP")
+            values.append(id)
+            with get_db() as conn:
+                conn.execute(f"UPDATE media_items SET {', '.join(updates)} WHERE id=?", values)
+
+    @staticmethod
+    def delete(id: int):
+        with get_db() as conn:
+            conn.execute("DELETE FROM media_items WHERE id=?", (id,))
+
+
+class WebDAVConnectionModel:
+    """外部 WebDAV 连接"""
+
+    @staticmethod
+    def list_all() -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            rows = conn.execute("SELECT * FROM webdav_connections ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM webdav_connections WHERE id=?", (id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def create(name: str, url: str, username: str = "", password: str = "") -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO webdav_connections (name,url,username,password) VALUES (?,?,?,?)",
+                (name, url, username, password))
+            return cur.lastrowid
+
+    @staticmethod
+    def update(id: int, name: Optional[str] = None, url: Optional[str] = None,
+               username: Optional[str] = None, password: Optional[str] = None):
+        updates, values = [], []
+        for col, val in (("name", name), ("url", url), ("username", username), ("password", password)):
+            if val is not None:
+                updates.append(f"{col}=?")
+                values.append(val)
+        if updates:
+            values.append(id)
+            with get_db() as conn:
+                conn.execute(f"UPDATE webdav_connections SET {', '.join(updates)} WHERE id=?", values)
+
+    @staticmethod
+    def delete(id: int):
+        with get_db() as conn:
+            conn.execute("DELETE FROM webdav_connections WHERE id=?", (id,))

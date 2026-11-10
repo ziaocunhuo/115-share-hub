@@ -1,0 +1,246 @@
+"""
+AI 识别分类改名服务。
+
+- OpenAI 兼容接口（/v1/chat/completions），配置存 settings 表：ai_api_url / ai_api_key / ai_model
+- 文件名识别：LLM 优先，正则兜底；输出统一结构：
+  {title, original_title, year, season, episode, category: movie|tv, new_name, confidence, source}
+- 规范命名规则：
+    电影:  Title (Year).ext
+    剧集:  Title (Year) S01E01.ext
+"""
+import json
+import re
+import logging
+from typing import Dict, Any, List, Optional
+
+import httpx
+
+from database import SettingsModel
+
+logger = logging.getLogger(__name__)
+
+VIDEO_EXT = ".mp4 .mkv .avi .ts .m2ts .mov .wmv .flv .iso .strm".split()
+
+# ---------- 正则兜底解析 ----------
+
+_TV_PATTERNS = [
+    # S01E01 / s1e1
+    (re.compile(r"[\.\s_\-\[]S(\d{1,2})E(\d{1,3})[\.\s_\-\]]?", re.I), "se"),
+    (re.compile(r"[\.\s_\-\[]S(\d{1,2})\.?E(\d{1,3})", re.I), "se"),
+    # EP01 / E01
+    (re.compile(r"[\.\s_\-\[](?:EP?)(\d{1,3})[\.\s_\-\]]?", re.I), "ep"),
+    # 第X季第Y集 / 第Y集
+    (re.compile(r"第\s*(\d{1,2})\s*季.*?第\s*(\d{1,4})\s*[集话話]"), "cn_se"),
+    (re.compile(r"第\s*(\d{1,4})\s*[集话話]"), "cn_ep"),
+    (re.compile(r"(\d{1,2})x(\d{1,3})[\.\s\-]", re.I), "x_se"),
+]
+_YEAR_RE = re.compile(r"[\.\(\s\[]((?:19|20)\d{2})[\.\)\s\]]?")
+_TITLE_NOISE = re.compile(
+    r"[\.\s_\-\[](?:4K|2160p|1080p|720p|480p|BluRay|BDRip|WEB-?DL|HDTV|DVDRip|REMUX|"
+    r"H\.?26[45]|HEVC|AVC|x26[45]|AAC|FLAC|DTS(?:-HD)?|TrueHD|Atmos|DDP?5?\.?1|HDR(?:10\+)?)"
+    r"[\.\s_\-\]]*",
+    re.I,
+)
+
+
+def regex_parse(file_name: str) -> Dict[str, Any]:
+    """纯正则解析文件名（AI 不可用/失败时的兜底）。"""
+    name = file_name.strip()
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", name)
+
+    season = episode = None
+    for pat, kind in _TV_PATTERNS:
+        m = pat.search(stem)
+        if m:
+            if kind == "se":
+                season, episode = int(m.group(1)), int(m.group(2))
+            elif kind == "x_se":
+                season, episode = int(m.group(1)), int(m.group(2))
+            elif kind == "cn_se":
+                season, episode = int(m.group(1)), int(m.group(2))
+            elif kind == "ep" and season is None:
+                episode = int(m.group(1))
+                season = 1
+            elif kind == "cn_ep" and episode is None:
+                episode = int(m.group(1))
+                season = season or 1
+            break
+
+    year = None
+    ym = _YEAR_RE.search(stem)
+    if ym:
+        year = int(ym.group(1))
+
+    # 清洗标题：去技术标记、去季集标记、分隔符转空格
+    title = _TITLE_NOISE.sub(" ", stem)
+    title = re.sub(r"[\.\s_\-\[]*(?:S\d{1,2}E?\d{0,3}|EP?\d{1,3}|第\d{1,2}季|第\d{1,4}[集话話])[\.\s_\-\]]*", " ", title, flags=re.I)
+    if year:
+        title = title.replace(str(year), " ")
+    title = re.sub(r"[\._]+", " ", title)
+    title = re.sub(r"\s{2,}", " ", title).strip(" -_.[]()")
+    # 去尾部残留的技术标记（如 "... WEB-DL"）
+    title = re.sub(r"\s*(?:WEB-?DL|BluRay|BDRip|REMUX|HDTV|DVDRip|WEBRip)$", "", title, flags=re.I).strip(" -_.")
+
+    is_tv = episode is not None or season is not None
+    category = "tv" if is_tv else "movie"
+    safe_title = re.sub(r'[\\/:*?"<>|]', " ", title or stem).strip()
+
+    if is_tv:
+        new_name = f"{safe_title} ({year or 'Unknown'}) S{season or 1:02d}E{episode or 1:02d}"
+    else:
+        new_name = f"{safe_title} ({year or 'Unknown'})"
+    return {
+        "title": safe_title,
+        "year": year,
+        "season": season,
+        "episode": episode,
+        "category": category,
+        "new_name": new_name,
+        "confidence": 0.6,
+        "source": "regex",
+    }
+
+
+def _extract_json(text: str) -> Optional[Any]:
+    """从 LLM 回复里提取 JSON（容忍 ```json 包裹 / 前后杂文）。"""
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*(.+?)\s*```", text, re.S)
+    if m:
+        text = m.group(1)
+    start = min([i for i in (text.find("["), text.find("{")) if i >= 0], default=-1)
+    if start < 0:
+        return None
+    try:
+        return json.loads(text[start:])
+    except Exception:
+        # 截到最后一个 ] 或 }
+        for end_ch in ("]", "}"):
+            end = text.rfind(end_ch)
+            if end > start:
+                try:
+                    return json.loads(text[start:end + 1])
+                except Exception:
+                    continue
+    return None
+
+
+async def _call_llm(api_url: str, api_key: str, model: str, user_prompt: str, timeout: float = 60.0) -> str:
+    url = api_url.rstrip("/")
+    if not url.endswith("/chat/completions"):
+        url = url + "/chat/completions" if url.endswith("/v1") else url.rsplit("/v1", 1)[0] + "/v1/chat/completions"
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        resp = await client.post(
+            url,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json={
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": _SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.1,
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data["choices"][0]["message"]["content"]
+
+
+_SYSTEM_PROMPT = """你是影视文件名识别引擎。对输入的每个视频文件名，识别出：
+title(中文或原名标题，不含年份和集数), year(年份数字，无则null), season(季数字，无则null), episode(集数字，无则null), category("movie"或"tv")。
+判定规则：有集数信息(如S01E01/第X集/EP01)或明确剧名结构 → tv，否则 movie。
+只输出 JSON 数组，每个元素 {"index": 序号, "title": "...", "year": 数字或null, "season": 数字或null, "episode": 数字或null, "category": "movie"|"tv"}，不要输出任何其它文字。"""
+
+
+def _merge_llm_result(llm_item: Dict[str, Any], fallback: Dict[str, Any], file_name: str) -> Dict[str, Any]:
+    """LLM 结果 + 正则兜底合并。"""
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", file_name.strip())
+    title = str(llm_item.get("title") or fallback["title"]).strip()
+    year = llm_item.get("year") or fallback.get("year")
+    season = llm_item.get("season") if llm_item.get("season") is not None else fallback.get("season")
+    episode = llm_item.get("episode") if llm_item.get("episode") is not None else fallback.get("episode")
+    category = llm_item.get("category") if llm_item.get("category") in ("movie", "tv") else fallback["category"]
+    if season or episode:
+        category = "tv"
+    safe_title = re.sub(r'[\\/:*?"<>|]', " ", str(title)).strip() or re.sub(r'[\\/:*?"<>|]', " ", stem).strip()
+    if category == "tv":
+        new_name = f"{safe_title} ({year or 'Unknown'}) S{int(season or 1):02d}E{int(episode or 1):02d}"
+    else:
+        new_name = f"{safe_title} ({year or 'Unknown'})"
+    return {
+        "title": safe_title,
+        "year": int(year) if year else None,
+        "season": int(season) if season else None,
+        "episode": int(episode) if episode else None,
+        "category": category,
+        "new_name": new_name,
+        "confidence": 0.95,
+        "source": "ai",
+    }
+
+
+async def recognize_names(file_names: List[str]) -> List[Dict[str, Any]]:
+    """批量识别文件名。AI 配置齐全且调用成功用 AI，否则/失败用正则。"""
+    cfg = get_ai_config()
+    results: List[Dict[str, Any]] = []
+    use_ai = bool(cfg.get("api_url") and cfg.get("api_key") and cfg.get("model"))
+
+    if use_ai:
+        try:
+            listing = "\n".join(f"{i+1}. {n}" for i, n in enumerate(file_names))
+            content = await _call_llm(cfg["api_url"], cfg["api_key"], cfg["model"], listing)
+            arr = _extract_json(content)
+            if isinstance(arr, list):
+                by_index = {}
+                for item in arr:
+                    try:
+                        by_index[int(item.get("index")) - 1] = item
+                    except (TypeError, ValueError):
+                        continue
+                for i, name in enumerate(file_names):
+                    fb = regex_parse(name)
+                    item = by_index.get(i)
+                    results.append(_merge_llm_result(item, fb, name) if item else fb)
+                return results
+        except Exception as e:
+            logger.warning(f"AI 识别失败，回退正则: {e}")
+
+    for name in file_names:
+        results.append(regex_parse(name))
+    return results
+
+
+def get_ai_config() -> Dict[str, str]:
+    return {
+        "api_url": SettingsModel.get("ai_api_url", ""),
+        "api_key": SettingsModel.get("ai_api_key", ""),
+        "model": SettingsModel.get("ai_model", ""),
+    }
+
+
+async def list_models() -> List[str]:
+    """从 /v1/models 拉取可用模型列表（OpenAI 兼容）。"""
+    cfg = get_ai_config()
+    if not cfg.get("api_url") or not cfg.get("api_key"):
+        raise RuntimeError("请先填写 API URL 和 API Key")
+    url = cfg["api_url"].rstrip("/")
+    if not url.endswith("/models"):
+        url = url + "/models" if url.endswith("/v1") else url.rsplit("/v1", 1)[0] + "/v1/models"
+    async with httpx.AsyncClient(timeout=20) as client:
+        resp = await client.get(url, headers={"Authorization": f"Bearer {cfg['api_key']}"})
+        resp.raise_for_status()
+        data = resp.json()
+    items = data.get("data") or []
+    return [m.get("id") for m in items if m.get("id")]
+
+
+async def test_connection() -> Dict[str, Any]:
+    """测试 AI 连通性：拉模型列表 + 发一条 1+1 测试对话。"""
+    cfg = get_ai_config()
+    if not cfg.get("api_url") or not cfg.get("api_key") or not cfg.get("model"):
+        return {"success": False, "message": "请先完整填写 API URL / API Key / 模型"}
+    try:
+        reply = await _call_llm(cfg["api_url"], cfg["api_key"], cfg["model"], "回复两个字：正常", timeout=30)
+        return {"success": True, "message": f"连接正常，模型回复: {reply.strip()[:50]}"}
+    except Exception as e:
+        return {"success": False, "message": f"连接失败: {e}"}
