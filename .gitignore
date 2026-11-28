@@ -6,3 +6,13 @@
 data/
 *.lnk
 .env
+.venv/
+venv/
+
+# 本地临时探针文件（含 cookie 副本，绝不提交）
+probe_cookie.txt
+probe_*.py
+qr_resp.json
+login_qrcode.png
+*.log
+push_via_api.py

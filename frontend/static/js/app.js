@@ -123,6 +123,81 @@ const app = createApp({
         const selectedLink = ref(null);
         let taskCheckInterval = null;
 
+        // ---------- 模块 B：媒体库整理分享 ----------
+        const libSources = ref('');
+        const libLibraryCid = ref('');
+        const libDryRun = ref(true);
+        const libResult = ref(null);
+
+        // ---------- 模块 C：违规分享清理 ----------
+        const cleanupDryRun = ref(true);
+        const cleanupExpiredToo = ref(false);
+        const cleanupResult = ref(null);
+        const myShares = ref([]);
+
+        const stateText = (st) => ({1:'正常',6:'违规',7:'已过期'}[st] || ('状态'+st));
+        const stateTagType = (st) => ({1:'success',6:'danger',7:'info'}[st] || '');
+        const fmtTime = (ts) => ts ? new Date(ts*1000).toLocaleString('zh-CN') : '';
+
+        const pollTaskResult = (taskId, onDone) => {
+            const iv = setInterval(async () => {
+                try {
+                    const r = await (await fetch(`/api/tasks/${taskId}`)).json();
+                    if (r.success) {
+                        currentTask.value = r.data;
+                        if (r.data.total > 0) taskProgress.value = Math.round((r.data.progress / r.data.total) * 100);
+                        if (r.data.status === 'completed' || r.data.status === 'failed') {
+                            clearInterval(iv);
+                            loading.value = false;
+                            try { onDone(JSON.parse(r.data.result || '{}'), r.data); } catch { onDone({}, r.data); }
+                            if (r.data.status === 'failed') ElMessage.error('任务失败: ' + (r.data.message || ''));
+                        }
+                    }
+                } catch (e) { clearInterval(iv); loading.value = false; ElMessage.error('查询任务失败: ' + e.message); }
+            }, 1500);
+        };
+
+        const runLibrary = async () => {
+            const sources = (libSources.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+            if (!sources.length) { ElMessage.warning('请至少填一个源目录'); return; }
+            if (!libLibraryCid.value.trim()) { ElMessage.warning('请填视频根目录 cid'); return; }
+            loading.value = true; libResult.value = null;
+            try {
+                const r = await (await fetch('/api/library/organize', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ sources, library_cid: libLibraryCid.value.trim(), dry_run: libDryRun.value })
+                })).json();
+                if (r.success) {
+                    ElMessage.success(r.data.message);
+                    taskDialogVisible.value = true; currentTask.value = { id: r.data.task_id };
+                    pollTaskResult(r.data.task_id, (res) => { libResult.value = res; loadStats(); });
+                } else { loading.value = false; ElMessage.error(r.detail || r.message || '启动失败'); }
+            } catch (e) { loading.value = false; ElMessage.error('启动失败: ' + e.message); }
+        };
+
+        const runCleanup = async () => {
+            loading.value = true; cleanupResult.value = null;
+            const extra = cleanupExpiredToo.value ? [7] : null;
+            try {
+                const r = await (await fetch('/api/cleanup/violations', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ dry_run: cleanupDryRun.value, extra_states: extra })
+                })).json();
+                if (r.success) {
+                    ElMessage.success(r.data.message);
+                    taskDialogVisible.value = true; currentTask.value = { id: r.data.task_id };
+                    pollTaskResult(r.data.task_id, (res) => { cleanupResult.value = res; loadMyShares(); loadStats(); });
+                } else { loading.value = false; ElMessage.error(r.detail || r.message || '启动失败'); }
+            } catch (e) { loading.value = false; ElMessage.error('启动失败: ' + e.message); }
+        };
+
+        const loadMyShares = async () => {
+            try {
+                const r = await (await fetch('/api/shares/my?offset=0&limit=100')).json();
+                if (r.success) myShares.value = (r.data && r.data.list) || [];
+            } catch (e) { console.error('加载我的分享失败', e); }
+        };
+
         // ================= 方法 =================
         const checkAuthStatus = async () => {
             try {
@@ -823,6 +898,7 @@ const app = createApp({
             await loadAiCfg();
             await loadTmdbCfg();
             if (authStatus.logged_in) await loadDirectoryTree();
+            if (authStatus.logged_in) loadMyShares();
             setInterval(loadStats, 10000);
         });
 
@@ -852,6 +928,10 @@ const app = createApp({
             saveAiCfg, loadAiModels, testAi, loadAiCandidates, runAiRename, openAiTab,
             getStatusType, getStatusText, getAuditType, getAuditText,
             formatFileSize, shortLink, copyShareLink, copyText,
+            // 模块 B / C
+            libSources, libLibraryCid, libDryRun, libResult, runLibrary,
+            cleanupDryRun, cleanupExpiredToo, cleanupResult, myShares, runCleanup, loadMyShares,
+            stateText, stateTagType, fmtTime,
         };
     }
 });

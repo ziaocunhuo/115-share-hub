@@ -2,6 +2,7 @@
 任务处理服务 - 处理转存、分享、审核检查、STRM生成等后台任务
 """
 import asyncio
+import os
 import time
 import json
 import string
@@ -18,12 +19,17 @@ from database import ShareLinkModel, TaskModel, SettingsModel, MediaModel, file_
 from p115_client import P115Client
 from ai_service import regex_parse
 
-# 配置日志
+# 防风控：每条链接处理（转存+分享）之间的间隔（秒），「一点点生成分享」
+SHARE_LINK_INTERVAL = float(os.getenv("SHARE_LINK_INTERVAL", "3"))
+
+# 配置日志（Windows 兼容：/tmp 不存在时落到 data 目录）
+def _log_path() -> str:
+    return str(Path(__file__).resolve().parent / "data" / "task_service.log")
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
     handlers=[
-        logging.FileHandler('/tmp/task_service.log'),
+        logging.FileHandler(_log_path(), encoding="utf-8"),
         logging.StreamHandler()
     ]
 )
@@ -284,7 +290,10 @@ class TaskService:
                 print(f"[ERROR] 处理链接异常: {str(e)}, link_info={link_info}")
                 fail_count += 1
                 continue
-        
+            # 防风控：每条处理完间隔一下，避免短时间密集生成分享触发风控
+            if idx < total - 1:
+                await asyncio.sleep(SHARE_LINK_INTERVAL)
+
         TaskModel.update(
             task_id,
             status="completed",

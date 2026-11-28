@@ -25,6 +25,8 @@ from task_service import task_service
 from play_service import resolve_play_url
 import ai_service
 import tmdb_service
+import cleanup_service
+import library_service
 from webdav_server import handle_dav, get_dav_credentials, dav_enabled
 from webdav_client import WebDAVClient
 
@@ -115,6 +117,17 @@ class ProcessLinksRequest(BaseModel):
     target_cid: Optional[str] = None  # 转存目标目录ID
 
 
+class CleanupRequest(BaseModel):
+    dry_run: bool = True
+    extra_states: Optional[List[int]] = None  # 额外清理状态，如 [7] 连已过期一起取消
+
+
+class LibraryOrganizeRequest(BaseModel):
+    sources: List[str]                      # 源目录（cid 或绝对路径）
+    library_cid: str                        # 视频根目录 cid（整理后作品文件夹放这里）
+    dry_run: bool = True
+
+
 @app.on_event("startup")
 async def startup_event():
     init_db()
@@ -130,7 +143,27 @@ async def shutdown_event():
 @app.get("/", response_class=HTMLResponse)
 async def index():
     html_path = Path(__file__).parent.parent / "frontend" / "templates" / "index.html"
-    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+    content = html_path.read_text(encoding="utf-8")
+    # 给本地静态资源注入版本号（基于文件修改时间），避免浏览器命中旧缓存导致功能不生效
+    static_dir = Path(__file__).parent.parent / "frontend" / "static"
+    import re
+    def _ver(m):
+        rel = m.group(1)
+        f = static_dir / rel
+        try:
+            return f'href="/static/{rel}?v={int(f.stat().st_mtime)}"'
+        except OSError:
+            return m.group(0)
+    content = re.sub(r'href="/static/([^"]+\.css)"', _ver, content)
+    def _ver_js(m):
+        rel = m.group(1)
+        f = static_dir / rel
+        try:
+            return f'src="/static/{rel}?v={int(f.stat().st_mtime)}"'
+        except OSError:
+            return m.group(0)
+    content = re.sub(r'src="/static/([^"]+\.js)"', _ver_js, content)
+    return HTMLResponse(content=content)
 
 
 # ============ 登录相关接口 ============
@@ -1065,6 +1098,71 @@ async def get_stats():
                 "media_tv": MediaModel.count("tv"),
             }
         }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ 模块 C：违规分享清理 ============
+
+@app.post("/api/cleanup/violations")
+async def cleanup_violations(req: CleanupRequest):
+    """扫描全部历史分享，取消违规分享（share_state=6）。
+
+    dry_run=true 只返回待清理清单，不实际取消；dry_run=false 才真正执行。
+    """
+    try:
+        client = get_client()
+        if not client.cookies:
+            raise HTTPException(status_code=400, detail="请先登录115账号")
+        task_id = TaskModel.create("cleanup_violations")
+        asyncio.create_task(
+            cleanup_service.cleanup_violations(task_id, client, dry_run=req.dry_run,
+                                               extra_states=req.extra_states)
+        )
+        return {"success": True, "data": {"task_id": task_id,
+                "message": ("预演扫描已启动" if req.dry_run else "违规清理已启动")}}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/shares/my")
+async def list_my_shares(offset: int = 0, limit: int = 100):
+    """列出当前账号的历史分享（实时查 115，含违规状态）。"""
+    try:
+        client = get_client()
+        if not client.cookies:
+            raise HTTPException(status_code=400, detail="请先登录115账号")
+        r = client.list_my_shares(offset=offset, limit=limit)
+        return {"success": True, "data": r}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ 模块 B：媒体库整理分享 ============
+
+@app.post("/api/library/organize")
+async def library_organize(req: LibraryOrganizeRequest):
+    """扫描源目录视频 → TMDB 识别 → 按作品整理 → 生成永久分享 → 删除作品文件夹。
+
+    dry_run=true 只扫描识别并返回整理/分享计划，不实际移动/分享/删除。
+    """
+    try:
+        client = get_client()
+        if not client.cookies:
+            raise HTTPException(status_code=400, detail="请先登录115账号")
+        # 解析源目录与根目录（支持 cid 或绝对路径）
+        source_cids = [library_service.resolve_cid(client, s.strip()) for s in req.sources if s.strip()]
+        library_cid = library_service.resolve_cid(client, req.library_cid.strip())
+        task_id = TaskModel.create("library_organize")
+        asyncio.create_task(
+            library_service.organize_and_share(task_id, client, source_cids, library_cid,
+                                               dry_run=req.dry_run)
+        )
+        return {"success": True, "data": {"task_id": task_id,
+                "message": ("预演扫描已启动" if req.dry_run else "媒体库整理已启动"),
+                "source_cids": source_cids, "library_cid": library_cid}}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

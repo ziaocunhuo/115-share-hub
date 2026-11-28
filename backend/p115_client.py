@@ -387,6 +387,84 @@ class P115Client:
         resp = self.client.get(url, params=params)
         return resp.json()
 
+    def list_all_files(self, cid: str = "0") -> List[Dict[str, Any]]:
+        """递归/分页拉取某目录下全部文件与目录（自动翻页）。"""
+        all_items: List[Dict[str, Any]] = []
+        offset = 0
+        limit = 1000
+        while True:
+            r = self.list_files(cid=cid, offset=offset, limit=limit)
+            if not r.get("state"):
+                break
+            data = r.get("data") or []
+            if not isinstance(data, list) or not data:
+                break
+            all_items.extend(data)
+            if len(data) < limit:
+                break
+            offset += limit
+        return all_items
+
+    def list_my_shares(self, offset: int = 0, limit: int = 100) -> Dict[str, Any]:
+        """列出当前账号的链接分享（对应网页「我的分享」）。
+
+        实测端点：GET /share/slist?user_id=<uid>&offset=&limit=
+        返回顶层结构 {state, count, list:[...]}, list 元素关键字段：
+          share_code / share_title / share_state(1正常 6违规 7已过期) /
+          share_state_text / have_vio_file(1=内含违规文件) / snap_id / create_time
+        """
+        url = f"{self.BASE_URL}/share/slist"
+        params = {"user_id": self._user_id(), "offset": offset, "limit": limit}
+        resp = self.client.get(url, params=params)
+        try:
+            return resp.json()
+        except ValueError:
+            return {"state": False, "error": resp.text[:200]}
+
+    def list_all_my_shares(self) -> List[Dict[str, Any]]:
+        """分页拉取账号全部历史分享。"""
+        all_shares: List[Dict[str, Any]] = []
+        offset = 0
+        limit = 100
+        while True:
+            r = self.list_my_shares(offset=offset, limit=limit)
+            if not r.get("state"):
+                break
+            lst = r.get("list") or []
+            if not isinstance(lst, list) or not lst:
+                break
+            all_shares.extend(lst)
+            if len(lst) < limit:
+                break
+            offset += limit
+        return all_shares
+
+    def rename_file(self, file_id: str, new_name: str) -> Dict[str, Any]:
+        """重命名文件或目录（实测参数格式来自 115driver）。"""
+        url = f"{self.BASE_URL}/files/batch_rename"
+        data = {
+            "fid": str(file_id),
+            "file_name": new_name,
+            f"files_new_name[{file_id}]": new_name,
+        }
+        resp = self.client.post(url, data=data)
+        return resp.json()
+
+    def move_file(self, target_cid: str, file_ids: List[str]) -> Dict[str, Any]:
+        """把文件/目录移动到目标目录 pid 下。"""
+        url = f"{self.BASE_URL}/files/move"
+        data = {"pid": str(target_cid)}
+        for i, fid in enumerate(file_ids):
+            data[f"fid[{i}]"] = str(fid)
+        resp = self.client.post(url, data=data)
+        return resp.json()
+
+    def get_cid_by_path(self, path: str) -> Dict[str, Any]:
+        """按路径取目录 cid：GET /files/getid?path=/xxx/yyy -> {state, data:{cid}}"""
+        url = f"{self.BASE_URL}/files/getid"
+        resp = self.client.get(url, params={"path": path})
+        return resp.json()
+
 
 def generate_qrcode_base64(image_bytes: bytes) -> str:
     """将二维码图片转换为base64"""

@@ -374,6 +374,95 @@
                             </div>
                         </el-tab-pane>
 
+                        <!-- ============ 媒体库整理分享（模块 B） ============ -->
+                        <el-tab-pane name="library">
+                            <template #label><span class="tab-label"><el-icon><FolderOpened /></el-icon>整理分享</span></template>
+                            <div class="card open" style="margin:12px 0">
+                                <div class="card-h"><div class="ci">🎬</div>
+                                    <div class="grow"><h3>扫描整理 → 生成永久分享 → 删源</h3>
+                                        <div class="sub">递归扫描指定目录的视频，TMDB 识别后按作品整理到视频根目录，对每个作品文件夹生成永久分享，分享成功后删除原文件夹。识别失败的文件跳过不动。</div></div>
+                                </div>
+                                <div class="card-b">
+                                    <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
+                                        <el-input v-model="libSources" type="textarea" :rows="3" placeholder="源目录，每行一个，支持 cid 数字或绝对路径（如 /电影/待整理）" style="min-width:360px;flex:1"></el-input>
+                                    </div>
+                                    <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
+                                        <el-input v-model="libLibraryCid" placeholder="视频根目录 cid（整理后作品文件夹放这里）" style="width:320px"></el-input>
+                                        <el-checkbox v-model="libDryRun">预演（只扫描识别+出清单，不移动/分享/删除）</el-checkbox>
+                                        <span class="toolbar-spacer"></span>
+                                        <el-button type="primary" round @click="runLibrary" :loading="loading"><el-icon><VideoPlay /></el-icon>开始</el-button>
+                                    </div>
+                                    <div v-if="libResult" class="lib-result" v-loading="loading">
+                                        <el-alert v-if="libResult.error" :title="libResult.error" type="error" :closable="false" style="margin-bottom:10px"></el-alert>
+                                        <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:#e6a23c">识别失败跳过 {{ libResult.skipped.length }} 个：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
+                                        <div v-if="libResult.details && libResult.details.length">
+                                            <div v-for="(d,i) in libResult.details" :key="i" class="lib-row">
+                                                <span class="lib-work">{{ d.work }}</span>
+                                                <span class="lib-files" v-if="d.files">{{ d.files }} 文件</span>
+                                                <a v-if="d.share_link" :href="d.share_link" target="_blank" class="lib-link">{{ d.share_link }}</a>
+                                                <span v-else-if="d.error" class="lib-err">失败：{{ d.error }}</span>
+                                                <span v-else class="lib-ok">已分享</span>
+                                            </div>
+                                        </div>
+                                        <div v-if="libResult.plan && libResult.plan.length" class="lib-plan">
+                                            <div style="font-weight:600;margin:6px 0">预演计划（{{ libResult.plan.length }} 个作品，未执行）：</div>
+                                            <div v-for="(p,i) in libResult.plan" :key="i" class="lib-row">
+                                                <span class="lib-work">{{ p.work }}</span>
+                                                <span class="lib-files">{{ p.category==='tv'?'剧集':'电影' }}{{ p.quality?' · '+p.quality:'' }} · {{ p.files.length }} 文件</span>
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </el-tab-pane>
+
+                        <!-- ============ 违规分享清理（模块 C） ============ -->
+                        <el-tab-pane name="cleanup">
+                            <template #label><span class="tab-label"><el-icon><Delete /></el-icon>违规清理</span></template>
+                            <div class="card open" style="margin:12px 0">
+                                <div class="card-h"><div class="ci">🧹</div>
+                                    <div class="grow"><h3>清理账号里的违规分享</h3>
+                                        <div class="sub">扫描全部历史分享，找出违规分享（状态 6）逐条取消。「内含违规文件」(have_vio_file=1) 但分享仍正常的不清理。</div></div>
+                                </div>
+                                <div class="card-b">
+                                    <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
+                                        <el-checkbox v-model="cleanupDryRun">预演（只出待清理清单，不实际取消）</el-checkbox>
+                                        <el-checkbox v-model="cleanupExpiredToo">同时清理已过期（状态 7）</el-checkbox>
+                                        <span class="toolbar-spacer"></span>
+                                        <el-button type="primary" round @click="runCleanup" :loading="loading"><el-icon><Delete /></el-icon>{{ cleanupDryRun ? '预演扫描' : '开始清理' }}</el-button>
+                                        <el-button round @click="loadMyShares" :loading="loading"><el-icon><Refresh /></el-icon>刷新列表</el-button>
+                                    </div>
+                                    <div v-if="cleanupResult" v-loading="loading" style="margin:10px 0">
+                                        <div style="margin:6px 0">账号分享状态分布：<span v-for="(v,k) in cleanupResult.state_counts" :key="k" style="margin-right:14px">
+                                            <el-tag :type="stateTagType(k)" size="small">{{ stateText(k) }}: {{ v }}</el-tag></span></div>
+                                        <div v-if="cleanupResult.to_cancel && cleanupResult.to_cancel.length">
+                                            <div style="font-weight:600;margin:8px 0">待清理 {{ cleanupResult.to_cancel.length }} 条：</div>
+                                            <div v-for="(s,i) in cleanupResult.to_cancel" :key="i" class="lib-row">
+                                                <el-tag :type="stateTagType(s.share_state)" size="small">{{ s.share_state_text }}</el-tag>
+                                                <span class="lib-work">{{ s.share_title }}</span>
+                                                <span class="lib-files">share_code: {{ s.share_code }}</span>
+                                            </div>
+                                        </div>
+                                        <div v-else-if="cleanupResult.to_cancel" style="color:#67c23a">没有需要清理的分享。</div>
+                                    </div>
+                                    <el-divider content-position="left">我的分享（实时）</el-divider>
+                                    <el-table :data="myShares" stripe size="small" v-loading="loading" max-height="420">
+                                        <el-table-column label="状态" width="90">
+                                            <template #default="s"><el-tag :type="stateTagType(s.row.share_state)" size="small">{{ s.row.share_state_text }}</el-tag></template>
+                                        </el-table-column>
+                                        <el-table-column prop="share_title" label="标题" show-overflow-tooltip min-width="260"></el-table-column>
+                                        <el-table-column prop="receive_count" label="接收" width="70"></el-table-column>
+                                        <el-table-column label="分享码" width="150">
+                                            <template #default="s"><a :href="s.row.share_url" target="_blank">{{ s.row.share_code }}</a></template>
+                                        </el-table-column>
+                                        <el-table-column label="分享时间" width="160">
+                                            <template #default="s">{{ fmtTime(s.row.create_time) }}</template>
+                                        </el-table-column>
+                                    </el-table>
+                                </div>
+                            </div>
+                        </el-tab-pane>
+
                         <!-- ============ WebDAV ============ -->
                         <el-tab-pane name="webdav">
                             <template #label><span class="tab-label"><el-icon><Connection /></el-icon>WebDAV</span></template>
