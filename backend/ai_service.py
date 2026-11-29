@@ -52,6 +52,19 @@ _NOISE_TAIL = re.compile(
 )
 _EMPTY_BRACKETS = re.compile(r"[\(\[]\s*[\)\]]")
 
+# 技术发布边界：首次出现分辨率/片源/编码/音轨关键词的位置——其前面是标题+年份+季集，
+# 后面全是发布技术信息（点号分隔的规格串）。在这截断，避免技术词被吞进 title。
+# 用前瞻要求后面是分隔符或结尾，防止 "Atmos7" 这类粘连匹配失败。
+# 注意：不在这里按「4位年份」截断——《银翼杀手 2049》《2001太空漫游》片名里就含年份，
+# 截断会误删片名；年份交给 TMDB/regex 后续单独提取剥离。
+_TECH_BOUNDARY = re.compile(
+    r"[\.\s_\-\[\(](?:2160[pi]|1080[pi]|720[pi]|480[pi]|4K|UHD|BluRay|BDRip|WEB-?DL|"
+    r"WEBRip|WEB\s*REPACK|REPACK|HDTV|DVDRip|REMUX|H\.?26[45]|HEVC|AVC|x26[45]|10\s*bit|"
+    r"DoVi|HDR(?:10\+)?|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|AAC|FLAC)"
+    r"(?=[\.\s_\-\]\)]|$)",
+    re.I,
+)
+
 
 def regex_parse(file_name: str) -> Dict[str, Any]:
     """纯正则解析文件名（AI 不可用/失败时的兜底）。"""
@@ -81,8 +94,23 @@ def regex_parse(file_name: str) -> Dict[str, Any]:
     if ym:
         year = int(ym.group(1))
 
-    # 清洗标题：去技术标记、去季集标记、分隔符转空格
-    title = _TITLE_NOISE.sub(" ", stem)
+    # 清洗标题：先剥所有方括号标签块（[组名][字幕][规格][Remux] 几乎都是发布信息，
+    # 不是标题；不剥的话 _TITLE_NOISE 只认已知技术词，[小海封装]/[68G]/[国配特效字幕]
+    # 会被全吞进 title，导致 TMDB 搜不到、输出 (Unknown)）。画质从原始名独立提取，
+    # 不受方括号剥离影响。循环剥以处理嵌套，再清残留孤立括号。
+    bracket_cleaned = stem
+    prev = None
+    while prev != bracket_cleaned:
+        prev = bracket_cleaned
+        bracket_cleaned = re.sub(r"\[[^\[\]]*\]", " ", bracket_cleaned)
+    bracket_cleaned = re.sub(r"[\[\]]", " ", bracket_cleaned)
+    # 技术发布边界截断：首次出现分辨率/片源/编码/音轨关键词之后全是发布规格
+    # （点号分隔的 "2160P.UHD.BluRay.Remux..." 串），丢给画质提取器单独处理，
+    # 不进 title 清洗，避免技术词污染标题（《蜘蛛侠...2026.2160P...》→ 保留标题）。
+    tb = _TECH_BOUNDARY.search(bracket_cleaned)
+    bracket_cleaned = bracket_cleaned[:tb.start()] if tb else bracket_cleaned
+    # 去技术标记、去季集标记、分隔符转空格
+    title = _TITLE_NOISE.sub(" ", bracket_cleaned)
     title = re.sub(r"[\.\s_\-\[]*(?:S\d{1,2}E?\d{0,3}|EP?\d{1,3}|第\d{1,2}季|第\d{1,4}[集话話])[\.\s_\-\]]*", " ", title, flags=re.I)
     # 去掉年份（连同括号，避免留下 "( )" 空括号）
     if year:
