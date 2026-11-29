@@ -1,11 +1,11 @@
 """模块 C：清理账号里违规的历史分享。
 
-扫描「我的分享」全量列表（slist），筛选违规分享（share_state=6），
-逐条取消（updateshare action=cancel）。
+扫描「我的分享」全量列表（slist），筛选违规分享，逐条取消（updateshare action=cancel）。
 
-判定依据（2026-11 实测）：
-  share_state = 1 正常，6 违规，7 已过期
-  have_vio_file = 1 仅表示「内含违规文件」，分享本身仍正常，**不清理**。
+判定依据（2026-11 实测，与 APP「链接分享」页标红「违规」一致）：
+  share_state = 6    分享本身被官方封禁失效 → 清理
+  have_vio_file = 1  内含违规文件（APP 标红「违规」），分享本身仍正常 → 也清理
+  share_state = 7    已过期 → 默认不清理，extra_states=[7] 可连它一起取消
 """
 import asyncio
 import logging
@@ -17,30 +17,41 @@ from database import TaskModel
 
 logger = logging.getLogger(__name__)
 
-# 违规状态码
+# 分享本身失效的状态码（官方封禁，链接打不开）
 VIOLATION_STATES = {6}
+# APP 里标红「违规」的另一依据：内含违规文件（have_vio_file=1）。
+# 这类分享 share_state 仍为 1（正常）但内容已被标记违规，默认一并清理。
+CLEAN_HAVE_VIO_FILE = True
 # 防风控：每条取消之间的间隔（秒）
 CANCEL_INTERVAL = float(__import__("os").getenv("CLEANUP_CANCEL_INTERVAL", "2"))
 
 
-def scan_shares(client: P115Client) -> Dict[str, Any]:
-    """扫描全部历史分享，返回按状态分组的统计与明细。"""
+def _is_violation(s: Dict[str, Any], target_states: set, include_vio_file: bool) -> bool:
+    st = int(s.get("share_state") or 0)
+    if st in target_states:
+        return True
+    if include_vio_file and int(s.get("have_vio_file") or 0) == 1:
+        return True
+    return False
+
+
+def scan_shares(client: P115Client, target_states: Optional[set] = None,
+                include_vio_file: bool = CLEAN_HAVE_VIO_FILE) -> Dict[str, Any]:
+    """扫描全部历史分享，返回按状态分组的统计与违规明细。"""
     all_shares = client.list_all_my_shares()
     by_state: Dict[int, List[Dict[str, Any]]] = {}
     for s in all_shares:
         st = int(s.get("share_state") or 0)
         by_state.setdefault(st, []).append(s)
-    violations = [s for s in all_shares if int(s.get("share_state") or 0) in VIOLATION_STATES]
+    ts = target_states if target_states is not None else set(VIOLATION_STATES)
+    violations = [s for s in all_shares if _is_violation(s, ts, include_vio_file)]
     return {
         "total": len(all_shares),
         "all": all_shares,
         "state_counts": {k: len(v) for k, v in by_state.items()},
+        "vio_file_count": sum(1 for s in all_shares if int(s.get("have_vio_file") or 0) == 1),
         "violations": violations,
     }
-
-
-def _all_from_scan(scan: Dict[str, Any]) -> List[Dict[str, Any]]:
-    return scan.get("all") or []
 
 
 async def cleanup_violations(task_id: int, client: Optional[P115Client],
@@ -57,15 +68,12 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
     TaskModel.update(task_id, status="running", progress=0,
                      message=f"扫描全部历史分享（dry_run={dry_run}）")
 
-    scan = scan_shares(client)
-    all_shares = scan["violations"]  # 仅违规的，scan 已只取 VIOLATION_STATES
-    # extra_states 里的其他状态（如 7 已过期）：从已扫描结果里取，避免重复请求
-    extra = [s for s in _all_from_scan(scan)
-             if int(s.get("share_state") or 0) in (target_states - VIOLATION_STATES)]
-    targets = all_shares + extra
+    scan = scan_shares(client, target_states=target_states, include_vio_file=CLEAN_HAVE_VIO_FILE)
+    targets = scan["violations"]
 
     TaskModel.update(task_id, total=len(targets), progress=0,
-                     message=f"扫描完成：共 {scan['total']} 条，待清理 {len(targets)} 条（状态 {sorted(target_states)}）")
+                     message=f"扫描完成：共 {scan['total']} 条，待清理 {len(targets)} 条"
+                             f"（状态 {sorted(target_states)} 或内含违规文件 have_vio_file=1）")
 
     preview = [{
         "share_code": s.get("share_code"),
@@ -78,9 +86,10 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
 
     if dry_run:
         TaskModel.update(task_id, status="completed", progress=len(targets),
-                         message=f"预演完成：将取消 {len(targets)} 条违规/过期分享（未实际执行）",
+                         message=f"预演完成：将取消 {len(targets)} 条违规分享（含 {scan['vio_file_count']} 条内含违规文件，未实际执行）",
                          result=_json({"dry_run": True, "to_cancel": preview,
-                                       "state_counts": scan["state_counts"]}))
+                                       "state_counts": scan["state_counts"],
+                                       "vio_file_count": scan["vio_file_count"]}))
         return
 
     success, fail = 0, 0
