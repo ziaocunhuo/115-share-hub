@@ -208,6 +208,7 @@ class ShareLinkModel:
     def update(
         id: int,
         status: Optional[str] = None,
+        file_name: Optional[str] = None,
         saved_file_id: Optional[str] = None,
         saved_pickcode: Optional[str] = None,
         my_share_code: Optional[str] = None,
@@ -224,6 +225,9 @@ class ShareLinkModel:
         if status is not None:
             updates.append("status = ?")
             values.append(status)
+        if file_name is not None:
+            updates.append("file_name = ?")
+            values.append(file_name)
         if saved_file_id is not None:
             updates.append("saved_file_id = ?")
             values.append(saved_file_id)
@@ -313,6 +317,16 @@ class ShareLinkModel:
                   AND status NOT IN ('canceled', 'failed')
                 ORDER BY created_at ASC
             """).fetchall()
+            return [dict(row) for row in rows]
+
+    @staticmethod
+    def get_by_my_share_code(my_share_code: str) -> List[Dict[str, Any]]:
+        """按我方分享码取所有行（整目录分享时多集共用同一个 my_share_code）。"""
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM share_links WHERE my_share_code = ? ORDER BY id ASC",
+                (my_share_code,)
+            ).fetchall()
             return [dict(row) for row in rows]
 
 

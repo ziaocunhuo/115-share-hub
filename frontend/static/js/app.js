@@ -1,3 +1,12 @@
+// app.js 一旦执行说明脚本没被拦截；挂载完成后再淡出启动层，避免内容闪一下
+(function () {
+    window.__hideBoot = function () {
+        var b = document.getElementById('boot');
+        if (!b) return;
+        b.classList.add('boot-hide');
+        setTimeout(function () { if (b.parentNode) b.parentNode.removeChild(b); }, 400);
+    };
+})();
 const { createApp, ref, reactive, onMounted, computed } = Vue;
 const { ElMessage, ElMessageBox } = ElementPlus;
 
@@ -67,6 +76,11 @@ const app = createApp({
         const pasteText = ref('');
         const selectedTargetCid = ref(null);
         const directoryTree = ref([]);
+        const autoOrganize = ref(true);          // 转存后是否刮削整理到 B
+        const selectedLibraryCid = ref(null);    // 整理目标目录 B
+        const shareAsFolder = ref(true);         // 按作品整目录分享（剔除违规集）
+        const strmUpload115 = ref(false);        // STRM 同步上传到 115
+        const selectedStrmUploadCid = ref(null); // 115 上的 STRM 根目录
         const recentLinks = ref([]);
 
         // ---------- 链接列表 ----------
@@ -83,6 +97,7 @@ const app = createApp({
         const strmMode = ref('redirect');
         const strmModeEdit = ref('redirect');
         const externalBaseUrl = ref('');
+        const strmUploadCidText = ref('');  // STRM 卡展示：已配置的 115 STRM 根 cid
 
         // ---------- 媒体库 ----------
         const mediaItems = ref([]);
@@ -112,7 +127,7 @@ const app = createApp({
         const aiStatusFilter = ref('completed');
 
         // ---------- TMDB ----------
-        const tmdbCfg = reactive({ api_key: '', api_key_masked: '', proxy: '', language: 'zh-CN', enabled: false });
+        const tmdbCfg = reactive({ api_key: '', api_key_masked: '', proxy: '', language: 'zh-CN', enabled: false, api_key_set: false });
 
         // ---------- 对话框 / 任务 ----------
         const taskDialogVisible = ref(false);
@@ -319,11 +334,35 @@ const app = createApp({
             try {
                 loading.value = true;
                 const payload = { text };
+                const cidOf = (v) => (Array.isArray(v) ? v[v.length - 1] : v);
                 if (selectedTargetCid.value) {
-                    const cid = Array.isArray(selectedTargetCid.value)
-                        ? selectedTargetCid.value[selectedTargetCid.value.length - 1]
-                        : selectedTargetCid.value;
-                    payload.target_cid = cid;
+                    payload.target_cid = cidOf(selectedTargetCid.value);
+                }
+                if (autoOrganize.value && selectedLibraryCid.value) {
+                    payload.library_cid = cidOf(selectedLibraryCid.value);
+                }
+                if (autoOrganize.value) {
+                    payload.share_as_folder = !!shareAsFolder.value;
+                    if (strmUpload115.value) {
+                        if (!selectedStrmUploadCid.value) {
+                            ElMessage.warning('已开启 STRM 上传，请选择 115 上的 STRM 根目录');
+                            loading.value = false;
+                            return;
+                        }
+                        const upCid = cidOf(selectedStrmUploadCid.value);
+                        // 先持久化到 settings（任务线程读 settings 决定是否上传）
+                        try {
+                            await fetch('/api/strm/mode', {
+                                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ mode: strmModeEdit.value,
+                                                       strm_upload_enabled: true, strm_upload_cid: upCid })
+                            });
+                        } catch (e) { /* ignore，不阻塞主流程 */ }
+                        payload.strm_upload = true;
+                        payload.strm_upload_cid = upCid;
+                    } else {
+                        payload.strm_upload = false;
+                    }
                 }
                 const response = await fetch('/api/links/process', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -446,6 +485,8 @@ const app = createApp({
                     strmMode.value = r.data.mode;
                     strmModeEdit.value = r.data.mode;
                     externalBaseUrl.value = r.data.external_base_url || '';
+                    strmUpload115.value = !!r.data.strm_upload_enabled;
+                    strmUploadCidText.value = r.data.strm_upload_cid || '';
                 }
             } catch (e) { /* ignore */ }
         };
@@ -453,11 +494,13 @@ const app = createApp({
         const saveStrmMode = async () => {
             try {
                 loading.value = true;
+                const body = { mode: strmModeEdit.value, external_base_url: externalBaseUrl.value,
+                               strm_upload_enabled: strmUpload115.value };
                 const r = await (await fetch('/api/strm/mode', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ mode: strmModeEdit.value, external_base_url: externalBaseUrl.value })
+                    body: JSON.stringify(body)
                 })).json();
-                if (r.success) { ElMessage.success('已保存'); strmMode.value = strmModeEdit.value; }
+                if (r.success) { ElMessage.success('已保存'); strmMode.value = strmModeEdit.value; loadStrmMode(); }
             } catch (e) { ElMessage.error('保存失败: ' + e.message); }
             finally { loading.value = false; }
         };
@@ -579,6 +622,7 @@ const app = createApp({
                     tmdbCfg.proxy = r.data.proxy;
                     tmdbCfg.language = r.data.language;
                     tmdbCfg.enabled = !!r.data.enabled;
+                    tmdbCfg.api_key_set = !!r.data.api_key_set;
                 }
             } catch (e) { /* ignore */ }
         };
@@ -907,9 +951,10 @@ const app = createApp({
             authStatus, userName, stats,
             qrcodeImage, qrcodeToken, qrcodeStatus, qrcodeMessage, qrcodeStatusText, qrcodeStatusType,
             cookieInput,
-            extractedLinks, pasteText, selectedTargetCid, directoryTree, recentLinks,
+            extractedLinks, pasteText, selectedTargetCid, directoryTree, autoOrganize, selectedLibraryCid, recentLinks,
+            shareAsFolder, strmUpload115, selectedStrmUploadCid,
             links, totalLinks, currentPage, pageSize, filterStatus, linkSelection, mobileChecked,
-            strmFiles, strmMode, strmModeEdit, externalBaseUrl,
+            strmFiles, strmMode, strmModeEdit, externalBaseUrl, strmUploadCidText,
             mediaItems, mediaCategory, mediaKeyword, mediaCounts, mediaTotal,
             mediaDialogVisible, selectedMedia,
             davServer, davConns, davForm, davBrowseVisible, browseConn, browsePath, browseItems, browseLoading,
@@ -939,5 +984,17 @@ const app = createApp({
 app.use(ElementPlus);
 for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
     app.component(key, component);
+    // in-DOM 模板：HTML 把标签名全转小写，多词 PascalCase（如 CircleCheck→circlecheck）
+    // 匹配不上注册名，导致图标不渲染。补小写别名兜底。
+    const lower = key.toLowerCase();
+    if (lower !== key) app.component(lower, component);
 }
+// Link / Picture 撞原生 HTML 标签（<link>/<picture> 是 void/原生元素），
+// Vue 会当原生元素跳过，改用不撞名的别名组件。
+app.component('icon-link', ElementPlusIconsVue.Link);
+app.component('icon-picture', ElementPlusIconsVue.Picture);
 app.mount('#app');
+// 挂载完成（DOM 已渲染）再淡出启动层，避免内容先闪一下
+if (typeof window.__hideBoot === 'function') {
+    requestAnimationFrame(function () { setTimeout(window.__hideBoot, 50); });
+}

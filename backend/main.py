@@ -114,7 +114,11 @@ class LoginRequest(BaseModel):
 
 class ProcessLinksRequest(BaseModel):
     text: str
-    target_cid: Optional[str] = None  # 转存目标目录ID
+    target_cid: Optional[str] = None   # 转存目标目录 A 的 cid
+    library_cid: Optional[str] = None  # 整理目标目录 B 的 cid（为空则不刮削整理，直接分享原文件）
+    share_as_folder: bool = True       # 按作品整目录分享（剔除违规集）；false=逐文件分享
+    strm_upload: Optional[bool] = None # 是否同步上传 STRM 到 115；None=沿用 settings 配置
+    strm_upload_cid: Optional[str] = None  # 115 上的 STRM 根目录 cid（传入则持久化到 settings）
 
 
 class CleanupRequest(BaseModel):
@@ -163,7 +167,8 @@ async def index():
         except OSError:
             return m.group(0)
     content = re.sub(r'src="/static/([^"]+\.js)"', _ver_js, content)
-    return HTMLResponse(content=content)
+    # HTML 不缓存，确保改完前端立刻生效，避免用户看到旧的 {{ }} 模板
+    return HTMLResponse(content=content, headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"})
 
 
 # ============ 登录相关接口 ============
@@ -341,8 +346,22 @@ async def process_links(request: ProcessLinksRequest):
             for link in links
         ]
 
+        # 整理目录 B：支持 cid 或绝对路径，解析失败则不整理（旧行为）
+        library_cid = None
+        if request.library_cid and request.library_cid.strip():
+            try:
+                library_cid = library_service.resolve_cid(client, request.library_cid.strip())
+            except ValueError as e:
+                logger.warning(f"整理目录解析失败，跳过刮削整理: {e}")
+
+        # STRM 上传到 115：本次显式开关覆盖 settings（仅本次任务生效）
+        if request.strm_upload is not None:
+            SettingsModel.set("strm_upload_enabled", "1" if request.strm_upload else "0")
+
         # 使用asyncio.create_task在同一个事件循环中执行
-        asyncio.create_task(task_service.process_share_links(task_id, link_dicts, target_cid=request.target_cid))
+        asyncio.create_task(task_service.process_share_links(
+            task_id, link_dicts, target_cid=request.target_cid,
+            library_cid=library_cid, share_as_folder=request.share_as_folder))
 
         return {
             "success": True,
@@ -528,6 +547,8 @@ async def export_links(format: str = "csv"):
 class StrmModeRequest(BaseModel):
     mode: str  # redirect | direct
     external_base_url: Optional[str] = None
+    strm_upload_enabled: Optional[bool] = None   # 是否同步上传 STRM 到 115
+    strm_upload_cid: Optional[str] = None        # 115 上的 STRM 根目录 cid
 
 
 @app.get("/api/strm/mode")
@@ -538,6 +559,8 @@ async def get_strm_mode():
             "mode": SettingsModel.get("strm_mode", "redirect"),
             "external_base_url": SettingsModel.get("external_base_url", ""),
             "external_base_url_auto": task_service._external_base(),
+            "strm_upload_enabled": SettingsModel.get("strm_upload_enabled", "0") == "1",
+            "strm_upload_cid": SettingsModel.get("strm_upload_cid", ""),
         },
     }
 
@@ -549,6 +572,10 @@ async def set_strm_mode(request: StrmModeRequest):
     SettingsModel.set("strm_mode", request.mode)
     if request.external_base_url is not None:
         SettingsModel.set("external_base_url", request.external_base_url.strip())
+    if request.strm_upload_enabled is not None:
+        SettingsModel.set("strm_upload_enabled", "1" if request.strm_upload_enabled else "0")
+    if request.strm_upload_cid is not None:
+        SettingsModel.set("strm_upload_cid", request.strm_upload_cid.strip())
     return {"success": True, "data": {"message": "已保存，点「重新生成全部」让存量 STRM 按新模式重写"}}
 
 
@@ -651,8 +678,10 @@ async def get_strm_file(filename: str, raw: int = 0):
 async def play_redirect(link_id: int, file_name: str = "video.mp4"):
     """302 到真实播放直链。STRM/外部播放器直接打开这个地址即可播放。"""
     try:
+        from urllib.parse import unquote
+        fname = unquote(file_name) if file_name else "video.mp4"
         client = task_service.client or get_client()
-        result = resolve_play_url(client, link_id)
+        result = resolve_play_url(client, link_id, fname)
         return RedirectResponse(result["url"], status_code=302)
     except LookupError:
         raise HTTPException(status_code=404, detail="记录不存在")
@@ -1165,8 +1194,6 @@ async def library_organize(req: LibraryOrganizeRequest):
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host=APP_HOST, port=APP_PORT, reload=APP_DEBUG)

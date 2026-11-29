@@ -36,11 +36,21 @@ _TV_PATTERNS = [
 ]
 _YEAR_RE = re.compile(r"[\.\(\s\[]((?:19|20)\d{2})[\.\)\s\]]?")
 _TITLE_NOISE = re.compile(
-    r"[\.\s_\-\[](?:4K|2160p|1080p|720p|480p|BluRay|BDRip|WEB-?DL|HDTV|DVDRip|REMUX|"
-    r"H\.?26[45]|HEVC|AVC|x26[45]|AAC|FLAC|DTS(?:-HD)?|TrueHD|Atmos|DDP?5?\.?1|HDR(?:10\+)?)"
+    r"[\.\s_\-\[](?:4K|2160p|1080p|720p|480p|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
+    r"HDTV|DVDRip|REMUX|Ultra\s*HD|UHD|原盘|洗码|DoVi|H\.?26[45]|HEVC|AVC|x26[45]|"
+    r"AAC|FLAC|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|HDR(?:10\+)?)"
     r"[\.\s_\-\]]*",
     re.I,
 )
+# 尾部残留技术标记（循环剥离，处理 "... 2160p 10bit HDR" 这类连续情况）
+_NOISE_TAIL = re.compile(
+    r"\s*(?:4K|2160p|1080p|720p|480p|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
+    r"HDTV|DVDRip|WEBRip|REMUX|Ultra\s*HD|UHD|原盘|洗码|DoVi|H\.?26[45]|HEVC|AVC|"
+    r"x26[45]|AAC|FLAC|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|"
+    r"HDR(?:10\+)?|国粤双语|国语|国配|简繁|特效字幕|内嵌|无水印|无广告)\s*$",
+    re.I,
+)
+_EMPTY_BRACKETS = re.compile(r"[\(\[]\s*[\)\]]")
 
 
 def regex_parse(file_name: str) -> Dict[str, Any]:
@@ -74,12 +84,33 @@ def regex_parse(file_name: str) -> Dict[str, Any]:
     # 清洗标题：去技术标记、去季集标记、分隔符转空格
     title = _TITLE_NOISE.sub(" ", stem)
     title = re.sub(r"[\.\s_\-\[]*(?:S\d{1,2}E?\d{0,3}|EP?\d{1,3}|第\d{1,2}季|第\d{1,4}[集话話])[\.\s_\-\]]*", " ", title, flags=re.I)
+    # 去掉年份（连同括号，避免留下 "( )" 空括号）
     if year:
-        title = title.replace(str(year), " ")
+        title = re.sub(r"[\.\(\[\s_\-]" + str(year) + r"[\.\)\]\s_\-]?", " ", title)
+    # 剥 "(年份)" / "(Unknown)" / "(未知)" 这类括号段：标准命名已把年份括进括号，
+    # 二次解析标准名时若不剥，"(Unknown)" 会被吞进 title（Unknown 非数字，年份剥离跳过）。
+    # 只剥纯数字年份或占位词括号，保留 "(Parasite)" 这类双语原名括号。
+    title = re.sub(
+        r"\s*[\(\[]\s*(?:(?:19|20)\d{2}|Unknown|未知|不详|null|None)\s*[\)\]]",
+        " ", title, flags=re.I)
+    # 剥画质方括号标签：本项目标准名末尾用【4K HDR BluRay】标记画质，
+    # 二次解析标准名时去掉，避免画质文字被吞进 title。
+    title = re.sub(r"【[^】]*】", " ", title)
+    # 剥末尾版本号（2.0 / 2160p.10bit 这类点号分隔的规格）和组名后缀（-GHD洗码1）
+    title = re.sub(r"[\.\-_]?\d+\.\d+$", " ", title)
+    title = re.sub(r"[\.\-_]\w*(?:洗码|组)?\d*$", " ", title)
     title = re.sub(r"[\._]+", " ", title)
     title = re.sub(r"\s{2,}", " ", title).strip(" -_.[]()")
-    # 去尾部残留的技术标记（如 "... WEB-DL"）
-    title = re.sub(r"\s*(?:WEB-?DL|BluRay|BDRip|REMUX|HDTV|DVDRip|WEBRip)$", "", title, flags=re.I).strip(" -_.")
+    # 点转空格后留下的版本号拆片（如 "2 0"），去掉尾部孤立的 "数字 数字"
+    title = re.sub(r"\s+\d{1,2}\s+\d{1,2}\s*$", " ", title).strip(" -_.[]()")
+    # 循环剥尾部残留技术标记（"... 2160p 10bit HDR" 连续情况）
+    prev = None
+    while prev != title:
+        prev = title
+        title = _NOISE_TAIL.sub("", title).strip(" -_.[]()")
+    # 去掉年份/标记剥离后留下的空括号 "[]" "( )"
+    title = _EMPTY_BRACKETS.sub(" ", title)
+    title = re.sub(r"\s{2,}", " ", title).strip(" -_.[]()")
 
     is_tv = episode is not None or season is not None
     category = "tv" if is_tv else "movie"

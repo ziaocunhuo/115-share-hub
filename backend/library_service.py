@@ -143,10 +143,11 @@ def _work_folder_name(info: Dict[str, Any]) -> str:
 
 
 def _episode_file_name(info: Dict[str, Any], ext: str) -> str:
-    year = info.get("year") or "Unknown"
+    # Emby 通用标准：集文件名不带年份（年份已在作品目录名 Title (Year) 里）。
+    # 格式: {title} S{NN}E{MM}【画质】.ext
     se = f"S{int(info.get('season') or 1):02d}E{int(info.get('episode') or 1):02d}"
     qual = f"【{info['quality']}】" if info.get("quality") else ""
-    return _safe_name(f"{info['title']} ({year}) {se}{qual}.{ext}")
+    return _safe_name(f"{info['title']} {se}{qual}.{ext}")
 
 
 def _movie_file_name(info: Dict[str, Any], ext: str) -> str:

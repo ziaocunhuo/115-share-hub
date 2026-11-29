@@ -4,9 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>115 Share Hub · 转存分享媒体中心</title>
-    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%236d5cff'/%3E%3Cstop offset='.55' stop-color='%239d50ff'/%3E%3Cstop offset='1' stop-color='%23ff5ca8'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect x='2' y='2' width='44' height='44' rx='13' fill='url(%23g)'/%3E%3Cpath d='M19 15.8v16.4c0 1.5 1.65 2.4 2.92 1.6l12.8-8.2a1.9 1.9 0 0 0 0-3.2l-12.8-8.2A1.9 1.9 0 0 0 19 15.8z' fill='white' opacity='.96'/%3E%3Ccircle cx='13' cy='24' r='2.6' fill='white' opacity='.75'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="https://unpkg.com/element-plus/dist/index.css">
-    <link rel="stylesheet" href="https://unpkg.com/element-plus/theme-chalk/dark/css-vars.css">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Crect x='2' y='2' width='44' height='44' rx='13' fill='%2306b6d4'/%3E%3Cpath d='M19 15.8v16.4c0 1.5 1.65 2.4 2.92 1.6l12.8-8.2a1.9 1.9 0 0 0 0-3.2l-12.8-8.2A1.9 1.9 0 0 0 19 15.8z' fill='white' opacity='.96'/%3E%3Ccircle cx='13' cy='24' r='2.6' fill='white' opacity='.75'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="/static/vendor/element-plus.css">
+    <link rel="stylesheet" href="/static/vendor/element-plus-dark.css">
     <link rel="stylesheet" href="/static/css/style.css">
     <script>
         // 主题：localStorage 持久化，避免闪烁（Element Plus 官方暗色用 html.dark）
@@ -18,9 +18,31 @@
             }
         })();
     </script>
+    <style>
+        /* Vue 未挂载前隐藏模板，避免用户看到 {{ }} 原文（X 浏览器等缓存/省流场景） */
+        [v-cloak] { display: none !important; }
+        /* 启动过渡层：JS 正常执行后淡出；被拦截/省流剥离时常驻显示指引 */
+        #boot { position: fixed; inset: 0; z-index: 99999; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 18px; background: linear-gradient(135deg, #0e7490, #06b6d4); color: #fff; font-family: system-ui, -apple-system, sans-serif; transition: opacity .35s ease; }
+        #boot.boot-hide { opacity: 0; }
+        #boot .spinner { width: 38px; height: 38px; border-radius: 50%; border: 3px solid rgba(255,255,255,.35); border-top-color: #fff; animation: bootspin .8s linear infinite; }
+        @keyframes bootspin { to { transform: rotate(360deg); } }
+        #boot .boot-title { font-size: 20px; font-weight: 600; letter-spacing: .5px; }
+        #boot .boot-tip { font-size: 13px; opacity: .9; max-width: 80vw; text-align: center; line-height: 1.6; }
+        .opts-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+        .opts-row .directory-cascader { min-width: 280px; flex: 1; }
+        .mb-alert { margin: 4px 0 8px; }
+        .upload-row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+        .upload-label { font-weight: 500; }
+    </style>
 </head>
 <body>
-    <div id="app">
+    <!-- 启动层：app.js 执行即淡出移除；若 JS 被浏览器拦截/省流剥离，常驻显示加载指引 -->
+    <div id="boot">
+        <div class="spinner"></div>
+        <div class="boot-title">115 Share Hub</div>
+        <div class="boot-tip">正在加载…<br>如长时间无响应，请关闭浏览器「省流 / 广告拦截」或换系统自带浏览器</div>
+    </div>
+    <div id="app" v-cloak>
         <!-- 背景装饰光斑 -->
         <div class="bg-blobs" aria-hidden="true">
             <div class="blob blob-1"></div>
@@ -34,16 +56,9 @@
                 <div class="logo">
                     <div class="logo-badge">
                         <svg viewBox="0 0 48 48" width="26" height="26" class="logo-svg">
-                            <defs>
-                                <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1">
-                                    <stop offset="0" stop-color="#6d5cff"/>
-                                    <stop offset=".55" stop-color="#9d50ff"/>
-                                    <stop offset="1" stop-color="#ff5ca8"/>
-                                </linearGradient>
-                            </defs>
-                            <rect x="2" y="2" width="44" height="44" rx="13" fill="url(#lg)"/>
-                            <path d="M19 15.8v16.4c0 1.5 1.65 2.4 2.92 1.6l12.8-8.2a1.9 1.9 0 0 0 0-3.2l-12.8-8.2A1.9 1.9 0 0 0 19 15.8z" fill="#fff" opacity=".96"/>
-                            <circle cx="13" cy="24" r="2.6" fill="#fff" opacity=".75"/>
+                            <rect x="2" y="2" width="44" height="44" rx="13" class="logo-bg"/>
+                            <path d="M19 15.8v16.4c0 1.5 1.65 2.4 2.92 1.6l12.8-8.2a1.9 1.9 0 0 0 0-3.2l-12.8-8.2A1.9 1.9 0 0 0 19 15.8z" class="logo-fg" opacity=".96"/>
+                            <circle cx="13" cy="24" r="2.6" class="logo-fg" opacity=".75"/>
                         </svg>
                     </div>
                     <div class="logo-text">
@@ -54,8 +69,8 @@
                 <div class="user-actions">
                     <el-tooltip :content="themeDark ? '切换到亮色模式' : '切换到夜间模式'" placement="bottom">
                         <button class="theme-toggle" @click="toggleTheme" :title="themeDark ? '亮色模式' : '夜间模式'">
-                            <span v-if="themeDark">☀️</span>
-                            <span v-else>🌙</span>
+                            <el-icon v-if="themeDark"><Sunny /></el-icon>
+                            <el-icon v-else><Moon /></el-icon>
                         </button>
                     </el-tooltip>
                     <template v-if="authStatus.logged_in">
@@ -78,7 +93,7 @@
                 <!-- 统计卡片 -->
                 <section class="stats-section">
                     <div class="stats-grid">
-                        <div class="stat-card stat-total"><div class="stat-icon"><el-icon :size="26"><Link /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.total }}</div><div class="stat-label">总链接数</div></div></div>
+                        <div class="stat-card stat-total"><div class="stat-icon"><el-icon :size="26"><icon-link /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.total }}</div><div class="stat-label">总链接数</div></div></div>
                         <div class="stat-card stat-pending"><div class="stat-icon"><el-icon :size="26"><Clock /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.pending }}</div><div class="stat-label">待处理</div></div></div>
                         <div class="stat-card stat-shared"><div class="stat-icon"><el-icon :size="26"><Share /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.shared }}</div><div class="stat-label">已分享</div></div></div>
                         <div class="stat-card stat-completed"><div class="stat-icon"><el-icon :size="26"><CircleCheck /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.completed }}</div><div class="stat-label">已完成</div></div></div>
@@ -98,9 +113,9 @@
                             <!-- 快捷处理（可折叠） -->
                             <div class="card" :class="{open: fold.quick}">
                                 <div class="card-h" @click="toggleFold('quick')">
-                                    <div class="ci">⚡</div>
+                                    <div class="ci"><el-icon><Lightning /></el-icon></div>
                                     <div class="grow"><h3>快捷处理</h3><div class="sub">粘贴 / 上传提取的 115 分享链接，批量转存→分享→STRM</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.quick">
                                     <el-form label-position="top" class="paste-form">
@@ -112,12 +127,38 @@
                                             <div class="inline-actions">
                                                 <el-cascader v-model="selectedTargetCid" :options="directoryTree"
                                                     :props="{ value: 'cid', label: 'n', children: 'children', checkStrictly: true }"
-                                                    placeholder="转存目录（默认根目录）" clearable class="directory-cascader full-width"></el-cascader>
+                                                    placeholder="转存目录（A，默认根目录）" clearable class="directory-cascader full-width"></el-cascader>
                                                 <el-upload :auto-upload="false" :show-file-list="false" :on-change="handleFileChange" accept=".txt,.md,.doc,.docx">
                                                     <el-button round><el-icon><Upload /></el-icon>从文件提取</el-button>
                                                 </el-upload>
                                             </div>
                                         </el-form-item>
+                                        <el-form-item>
+                                            <el-switch v-model="autoOrganize" active-text="转存后自动刮削整理并分享"
+                                                inactive-text="仅转存分享（不整理）"></el-switch>
+                                        </el-form-item>
+                                        <el-form-item v-if="autoOrganize">
+                                            <el-cascader v-model="selectedLibraryCid" :options="directoryTree"
+                                                :props="{ value: 'cid', label: 'n', children: 'children', checkStrictly: true }"
+                                                placeholder="整理目标目录（B，刮削后按电影/剧集分类存放）" clearable class="directory-cascader full-width"></el-cascader>
+                                        </el-form-item>
+                                        <el-form-item v-if="autoOrganize">
+                                            <div class="opts-row">
+                                                <el-switch v-model="shareAsFolder" active-text="整目录分享（逐集预审剔除违规集，同作品只产生一条分享）"
+                                                    inactive-text="逐文件分享"></el-switch>
+                                            </div>
+                                        </el-form-item>
+                                        <el-form-item v-if="autoOrganize">
+                                            <div class="opts-row">
+                                                <el-switch v-model="strmUpload115" active-text="STRM 同步上传到 115"
+                                                    inactive-text="STRM 仅存本地"></el-switch>
+                                                <el-cascader v-if="strmUpload115" v-model="selectedStrmUploadCid" :options="directoryTree"
+                                                    :props="{ value: 'cid', label: 'n', children: 'children', checkStrictly: true }"
+                                                    placeholder="115 上的 STRM 根目录" clearable class="directory-cascader"></el-cascader>
+                                            </div>
+                                        </el-form-item>
+                                        <el-alert v-if="autoOrganize && !tmdbCfg.api_key_set" type="warning" :closable="false" show-icon
+                                            title="未配置 TMDB Key，将用规则命名（无中文名）。可在下方「TMDB 识别与刮削」卡片填入后启用。" class="mb-alert"></el-alert>
                                         <div class="form-actions">
                                             <el-button type="primary" @click="processPasteText" round size="large" :loading="loading">
                                                 <el-icon><VideoPlay /></el-icon>开始处理
@@ -131,9 +172,9 @@
                             <!-- 最近动态（可折叠，默认收起只显示摘要） -->
                             <div class="card" :class="{open: fold.recent}">
                                 <div class="card-h" @click="toggleFold('recent')">
-                                    <div class="ci">🕒</div>
+                                    <div class="ci"><el-icon><Clock /></el-icon></div>
                                     <div class="grow"><h3>最近处理</h3><div class="sub">{{ recentLinks.length ? `最新 ${recentLinks.length} 条记录` : '暂无记录' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.recent">
                                     <div class="recent-list">
@@ -267,9 +308,9 @@
                             <!-- 播放模式设置（默认折叠） -->
                             <div class="card" :class="{open: fold.strmMode}">
                                 <div class="card-h" @click="toggleFold('strmMode')">
-                                    <div class="ci">🎬</div>
+                                    <div class="ci"><el-icon><VideoPlay /></el-icon></div>
                                     <div class="grow"><h3>播放模式</h3><div class="sub">当前：{{ strmMode === 'redirect' ? '302 实时直链（推荐，永不过期）' : '直链写死（会过期）' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.strmMode">
                                     <el-alert type="info" :closable="false" show-icon class="info-alert" title="什么是 STRM？">
@@ -283,6 +324,11 @@
                                             <el-radio value="direct">直链写死（调试用）</el-radio>
                                         </el-radio-group>
                                         <el-input v-model="externalBaseUrl" placeholder="外部访问地址（留空自动探测，如 http://192.168.1.5:8080）" clearable></el-input>
+                                        <div class="upload-row">
+                                            <span class="upload-label">STRM 同步上传到 115</span>
+                                            <el-tag v-if="strmUploadCidText" size="small" type="success" effect="plain" round>已配置根目录 cid: {{ strmUploadCidText }}</el-tag>
+                                            <span v-else class="sub">未配置（在上方「快捷处理」开启并选择目录后自动记忆）</span>
+                                        </div>
                                         <div class="inline-actions">
                                             <el-button type="primary" round @click="saveStrmMode" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
                                             <el-button round @click="batchRegenerate" :loading="loading"><el-icon><Refresh /></el-icon>重新生成全部 STRM</el-button>
@@ -294,9 +340,9 @@
                             <!-- 文件列表（默认折叠，只显示数量摘要） -->
                             <div class="card" :class="{open: fold.strmList}">
                                 <div class="card-h" @click="toggleFold('strmList')">
-                                    <div class="ci">📁</div>
+                                    <div class="ci"><el-icon><Folder /></el-icon></div>
                                     <div class="grow"><h3>STRM 文件</h3><div class="sub">共 {{ strmFiles.length }} 个</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.strmList">
                                     <el-table v-if="!isMobile" :data="strmFiles" stripe class="strm-table">
@@ -348,7 +394,7 @@
                                         <template #append><el-button @click="loadMedia"><el-icon><Search /></el-icon></el-button></template>
                                     </el-input>
                                     <span class="toolbar-spacer"></span>
-                                    <el-button round @click="scrapeAllMedia" :loading="loading" title="对没有海报的条目批量刮削"><el-icon><Picture /></el-icon>TMDB 刮削</el-button>
+                                    <el-button round @click="scrapeAllMedia" :loading="loading" title="对没有海报的条目批量刮削"><el-icon><icon-picture /></el-icon>TMDB 刮削</el-button>
                                     <el-button round @click="scanMedia" :loading="loading"><el-icon><Refresh /></el-icon>扫描入库</el-button>
                                 </div>
 
@@ -362,7 +408,7 @@
                                             </template>
                                             <span class="poster-cat">{{ m.category === 'tv' ? '剧集' : '电影' }}</span>
                                             <span v-if="m.category === 'tv' && m.episode" class="poster-ep">S{{ String(m.season||1).padStart(2,'0') }}E{{ String(m.episode).padStart(2,'0') }}</span>
-                                            <span v-if="m.rating" class="poster-rating">★ {{ m.rating }}</span>
+                                            <span v-if="m.rating" class="poster-rating"><el-icon><Star /></el-icon>{{ m.rating }}</span>
                                         </div>
                                         <div class="poster-title" :title="m.name">{{ m.name }}</div>
                                         <div class="poster-meta">{{ m.year || '—' }} · {{ {ai:'AI', tmdb:'TMDB', regex:'规则'}[m.identify_source] || '规则' }}</div>
@@ -378,7 +424,7 @@
                         <el-tab-pane name="library">
                             <template #label><span class="tab-label"><el-icon><FolderOpened /></el-icon>整理分享</span></template>
                             <div class="card open" style="margin:12px 0">
-                                <div class="card-h"><div class="ci">🎬</div>
+                                <div class="card-h"><div class="ci"><el-icon><FolderOpened /></el-icon></div>
                                     <div class="grow"><h3>扫描整理 → 生成永久分享 → 删源</h3>
                                         <div class="sub">递归扫描指定目录的视频，TMDB 识别后按作品整理到视频根目录，对每个作品文件夹生成永久分享，分享成功后删除原文件夹。识别失败的文件跳过不动。</div></div>
                                 </div>
@@ -394,7 +440,7 @@
                                     </div>
                                     <div v-if="libResult" class="lib-result" v-loading="loading">
                                         <el-alert v-if="libResult.error" :title="libResult.error" type="error" :closable="false" style="margin-bottom:10px"></el-alert>
-                                        <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:#e6a23c">识别失败跳过 {{ libResult.skipped.length }} 个：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
+                                        <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:var(--text-secondary)">识别失败跳过 {{ libResult.skipped.length }} 个：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
                                         <div v-if="libResult.details && libResult.details.length">
                                             <div v-for="(d,i) in libResult.details" :key="i" class="lib-row">
                                                 <span class="lib-work">{{ d.work }}</span>
@@ -420,7 +466,7 @@
                         <el-tab-pane name="cleanup">
                             <template #label><span class="tab-label"><el-icon><Delete /></el-icon>违规清理</span></template>
                             <div class="card open" style="margin:12px 0">
-                                <div class="card-h"><div class="ci">🧹</div>
+                                <div class="card-h"><div class="ci"><el-icon><Delete /></el-icon></div>
                                     <div class="grow"><h3>清理账号里的违规分享</h3>
                                         <div class="sub">扫描全部历史分享，找出违规分享（状态 6）逐条取消。「内含违规文件」(have_vio_file=1) 但分享仍正常的不清理。</div></div>
                                 </div>
@@ -443,7 +489,7 @@
                                                 <span class="lib-files">share_code: {{ s.share_code }}</span>
                                             </div>
                                         </div>
-                                        <div v-else-if="cleanupResult.to_cancel" style="color:#67c23a">没有需要清理的分享。</div>
+                                        <div v-else-if="cleanupResult.to_cancel" style="color:var(--text-secondary)">没有需要清理的分享。</div>
                                     </div>
                                     <el-divider content-position="left">我的分享（实时）</el-divider>
                                     <el-table :data="myShares" stripe size="small" v-loading="loading" max-height="420">
@@ -470,11 +516,11 @@
                             <!-- 本机服务端（默认展开关键信息） -->
                             <div class="card" :class="{open: fold.davSrv}">
                                 <div class="card-h" @click="toggleFold('davSrv')">
-                                    <div class="ci">🌐</div>
+                                    <div class="ci"><el-icon><Connection /></el-icon></div>
                                     <div class="grow"><h3>本机 WebDAV 服务</h3><div class="sub">{{ davServer.enabled ? '已开启 · ' + davServer.url_hint : '已关闭' }}</div></div>
                                     <el-switch v-model="davServer.enabled" @click.stop @change="saveDavEnabled"
                                         active-text="" style="margin-right:12px"></el-switch>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.davSrv">
                                     <div class="dav-url-box">
@@ -504,9 +550,9 @@
                             <!-- 外部连接管理（默认折叠） -->
                             <div class="card" :class="{open: fold.davConn}">
                                 <div class="card-h" @click="toggleFold('davConn')">
-                                    <div class="ci">🔗</div>
+                                    <div class="ci"><el-icon><icon-link /></el-icon></div>
                                     <div class="grow"><h3>外部 WebDAV 连接</h3><div class="sub">{{ davConns.length ? `已配 ${davConns.length} 个连接` : '连接 NAS / OpenList / Alist 浏览管理文件' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.davConn">
                                     <div class="dav-conn-form">
@@ -543,9 +589,9 @@
                             <!-- AI 配置（默认折叠） -->
                             <div class="card" :class="{open: fold.aiCfg}">
                                 <div class="card-h" @click="toggleFold('aiCfg')">
-                                    <div class="ci">🤖</div>
+                                    <div class="ci"><el-icon><Cpu /></el-icon></div>
                                     <div class="grow"><h3>AI 配置</h3><div class="sub">{{ aiCfg.model ? `模型：${aiCfg.model}` : 'OpenAI 兼容接口，未配置时用内置规则识别' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.aiCfg">
                                     <div class="inline-actions" style="margin-bottom:12px">
@@ -566,9 +612,9 @@
                             <!-- 选择并改名（默认折叠） -->
                             <div class="card" :class="{open: fold.aiRun}">
                                 <div class="card-h" @click="toggleFold('aiRun')">
-                                    <div class="ci">✏️</div>
+                                    <div class="ci"><el-icon><EditPen /></el-icon></div>
                                     <div class="grow"><h3>识别并改名</h3><div class="sub">从已处理链接中选取，识别 标题/年份/季集 并分类归档</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.aiRun">
                                     <div class="list-toolbar" style="margin-bottom:12px">
@@ -595,8 +641,8 @@
                                     </el-table>
                                     <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="改名结果">
                                         <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
-                                            <el-icon v-if="r.success" color="#10b981"><CircleCheck /></el-icon>
-                                            <el-icon v-else color="#ef4444"><CircleClose /></el-icon>
+                                            <el-icon v-if="r.success" class="icon-ok"><CircleCheck /></el-icon>
+                                            <el-icon v-else class="icon-no"><CircleClose /></el-icon>
                                             <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
                                             <el-tag size="small" round>{{ r.category === 'tv' ? '剧集' : '电影' }}</el-tag>
                                             <el-tag size="small" type="info" round>{{ r.source === 'ai' ? 'AI' : '规则' }}</el-tag>
@@ -613,9 +659,9 @@
                             <!-- TMDB 刮削配置（默认收起） -->
                             <div class="card" :class="{open: fold.tmdbCfg}">
                                 <div class="card-h" @click="toggleFold('tmdbCfg')">
-                                    <div class="ci">🎞️</div>
+                                    <div class="ci"><el-icon><icon-picture /></el-icon></div>
                                     <div class="grow"><h3>TMDB 识别与刮削</h3><div class="sub">{{ tmdbCfg.api_key_set ? (tmdbCfg.enabled ? '已启用 · 媒体库自动刮削中文名/海报/简介' : 'Key 已配置，但当前未启用') : '配置 Key 后媒体库自动匹配 TMDB（中文名 + 海报 + 简介 + 评分）' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.tmdbCfg">
                                     <div class="inline-actions" style="margin-bottom:12px">
@@ -636,9 +682,9 @@
                             <!-- AI 识别配置（默认收起） -->
                             <div class="card" :class="{open: fold.aiCfgSettings}">
                                 <div class="card-h" @click="toggleFold('aiCfgSettings')">
-                                    <div class="ci">🤖</div>
+                                    <div class="ci"><el-icon><Cpu /></el-icon></div>
                                     <div class="grow"><h3>AI 识别（文件名解析）</h3><div class="sub">{{ aiCfg.model ? `模型：${aiCfg.model}` : 'OpenAI 兼容接口；未配置时用内置规则识别' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.aiCfgSettings">
                                     <div class="inline-actions" style="margin-bottom:12px">
@@ -659,9 +705,9 @@
                             <!-- 登录（默认折叠，只显示状态摘要） -->
                             <div class="card" :class="{open: fold.login}">
                                 <div class="card-h" @click="toggleFold('login')">
-                                    <div class="ci">🔐</div>
+                                    <div class="ci"><el-icon><Lock /></el-icon></div>
                                     <div class="grow"><h3>115 账号</h3><div class="sub">{{ authStatus.logged_in ? `已登录：${userName}` : '未登录 —— 扫码或 Cookie 登录后才能转存分享' }}</div></div>
-                                    <span class="caret">▾</span>
+                                    <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                                 </div>
                                 <div class="card-b" v-show="fold.login">
                                     <div class="login-grid">
@@ -761,7 +807,7 @@
                     </div>
                     <div class="media-detail-info">
                         <h3>{{ selectedMedia.name }}
-                            <el-tag v-if="selectedMedia.rating" size="small" type="warning" effect="dark" round style="margin-left:4px">★ {{ selectedMedia.rating }}</el-tag>
+                            <el-tag v-if="selectedMedia.rating" size="small" type="warning" effect="dark" round style="margin-left:4px"><el-icon><Star /></el-icon>{{ selectedMedia.rating }}</el-tag>
                         </h3>
                         <p class="sub">{{ selectedMedia.category === 'tv' ? '剧集' : '电影' }}{{ selectedMedia.year ? ' · ' + selectedMedia.year : '' }}
                             <el-tag v-if="selectedMedia.category==='tv' && selectedMedia.season" size="small" round style="margin-left:6px">S{{ String(selectedMedia.season).padStart(2,'0') }}E{{ String(selectedMedia.episode||1).padStart(2,'0') }}</el-tag>
@@ -774,7 +820,7 @@
                             <el-button type="success" round @click="playMedia(selectedMedia)" :disabled="!selectedMedia.source_link_id">
                                 <el-icon><VideoPlay /></el-icon>播放
                             </el-button>
-                            <el-button round @click="scrapeMediaOne(selectedMedia)" :loading="loading" title="TMDB 刮削中文名与海报"><el-icon><Picture /></el-icon>TMDB 识别</el-button>
+                            <el-button round @click="scrapeMediaOne(selectedMedia)" :loading="loading" title="TMDB 刮削中文名与海报"><el-icon><icon-picture /></el-icon>TMDB 识别</el-button>
                             <el-button round @click="aiRenameOne(selectedMedia)" :loading="loading"><el-icon><MagicStick /></el-icon>AI 重识别</el-button>
                             <el-button text type="danger" @click="removeMedia(selectedMedia)"><el-icon><Delete /></el-icon>移出</el-button>
                         </div>
@@ -808,9 +854,40 @@
 
     <footer class="app-footer">115 Share Hub · 转存 · 分享 · STRM · 媒体库 · WebDAV · AI 改名</footer>
 
-    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
-    <script src="https://unpkg.com/element-plus"></script>
-    <script src="https://unpkg.com/@element-plus/icons-vue"></script>
+    <script src="/static/vendor/vue.global.prod.js"></script>
+    <script src="/static/vendor/element-plus.full.min.js"></script>
+    <script src="/static/vendor/element-plus-icons.min.js"></script>
+    <script>
+    // 前端加载诊断：若 Vue 没挂上（脚本被拦截/省流截断/缓存旧版/报错），
+    // 显示可见横幅告知原因。用字符串拼接避免源码里出现 mustache 字面量误判自身。
+    (function () {
+        var errors = [];
+        var MUST = '{' + '{';
+        window.addEventListener('error', function (e) {
+            var m = (e.message || '') + (e.filename ? ' @' + e.filename : '');
+            errors.push(m.slice(0, 200));
+        });
+        function showDiag(reason) {
+            var d = document.createElement('div');
+            d.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:99999;background:#b91c1c;color:#fff;padding:10px 14px;font:14px/1.5 sans-serif;white-space:normal;word-break:break-all;';
+            var checks = 'Vue=' + (typeof Vue) + ' ElementPlus=' + (typeof ElementPlus) + ' Icons=' + (typeof ElementPlusIconsVue);
+            d.innerHTML = '<b>前端加载失败</b>：' + reason + '<br>' + checks + (errors.length ? '<br>错误：' + errors.join(' | ') : '') + '<br>请：①关闭浏览器「广告拦截/省流/极速模式」②清缓存或无痕打开 ③换系统浏览器';
+            document.body.appendChild(d);
+        }
+        function rawMust() {
+            var app = document.getElementById('app');
+            return app ? app.innerHTML.indexOf(MUST) !== -1 : false;
+        }
+        function check() {
+            if (typeof Vue === 'undefined') {
+                showDiag('Vue 脚本未加载（被广告拦截/省流模式拦截或网络未取到）');
+            } else if (rawMust()) {
+                showDiag('Vue 已加载但应用未挂载（app.js 报错，见下）');
+            }
+        }
+        setTimeout(check, 5000);
+    })();
+    </script>
     <script src="/static/js/app.js"></script>
 </body>
 </html>

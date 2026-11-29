@@ -13,7 +13,7 @@ import time
 from typing import Dict, Any, List, Optional
 
 from p115_client import P115Client
-from database import TaskModel
+from database import TaskModel, ShareLinkModel, file_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,49 @@ def scan_shares(client: P115Client, target_states: Optional[set] = None,
         "vio_file_count": sum(1 for s in all_shares if int(s.get("have_vio_file") or 0) == 1),
         "violations": violations,
     }
+
+
+def _remember_violation(client: P115Client, share_code: str, title: Optional[str]):
+    """取消违规分享后，把文件指纹/SHA1 记入库，后续同文件转存时自动跳过。
+
+    用 share/snap 拉取分享内文件列表的 n/s/sha，写入 share_links 并标 audit_status=failed。
+    已有记录则幂等更新为 failed，不重复入库。
+    """
+    try:
+        snap = client.get_share_info(share_code)
+        files = (snap.get("data") or {}).get("list") or []
+        notes = "历史清理违规，记忆跳过"
+        for f in files:
+            if not isinstance(f, dict):
+                continue
+            n = f.get("n") or f.get("fn") or ""
+            s = f.get("s") or f.get("fs") or 0
+            try:
+                s = int(s)
+            except (TypeError, ValueError):
+                s = 0
+            sha = (f.get("sha") or f.get("sha1") or "").strip().upper() or None
+            if not n:
+                continue
+            fp = file_fingerprint(n, s)
+            existing = ShareLinkModel.find_history(fp, sha)
+            if existing:
+                if existing.get("audit_status") != "failed":
+                    ShareLinkModel.update(existing["id"], audit_status="failed",
+                                          status="canceled", notes=notes)
+                continue
+            lid = ShareLinkModel.create(
+                original_link=f"https://115.com/s/{share_code}",
+                share_code=share_code,
+                file_name=title or n,
+                file_size=s,
+                file_fp=fp,
+                file_sha=sha,
+                notes=notes,
+            )
+            ShareLinkModel.update(lid, audit_status="failed", status="canceled")
+    except Exception:
+        logger.exception(f"回写违规记忆失败: {share_code}")
 
 
 async def cleanup_violations(task_id: int, client: Optional[P115Client],
@@ -101,6 +144,8 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
             if r.get("state"):
                 success += 1
                 logger.info(f"已取消分享 {code} ({title})")
+                # 回写违规记忆：snap 取文件的 sha/指纹入库，后续同文件转存时自动跳过
+                _remember_violation(client, code, title)
             else:
                 fail += 1
                 logger.warning(f"取消分享失败 {code}: {r.get('error') or r}")

@@ -154,18 +154,21 @@ class P115Client:
         
         return None, None
     
-    def get_share_info(self, share_code: str, receive_code: Optional[str] = None) -> Dict[str, Any]:
+    def get_share_info(self, share_code: str, receive_code: Optional[str] = None,
+                       cid: str = "0") -> Dict[str, Any]:
         """获取分享链接信息。
 
         2026-09-25 实测：webapi.115.com/share/snap 被 WAF 风控拦截（405 + HTML 验证页，
         GET/POST 均如此，downurl 不受影响），改用 app 端
         proapi.115.com/android/2.0/share/snap —— 结构兼容（data.list/shareinfo），
         但字段名不同（fn/fs/sha1），此处归一化为旧结构（n/s/sha）供上层统一使用。
+
+        :param cid: 分享内目录 id，用于递归探查目录分享的子内容（顶层默认 "0"）。
         """
         params = {
             "share_code": share_code,
             "receive_code": receive_code or "",
-            "cid": "0",
+            "cid": cid or "0",
             "offset": "0",
             "limit": "115",
         }
@@ -464,6 +467,31 @@ class P115Client:
         url = f"{self.BASE_URL}/files/getid"
         resp = self.client.get(url, params={"path": path})
         return resp.json()
+
+    def upload_file(self, local_path: str, target_cid: str,
+                    filename: Optional[str] = None) -> Dict[str, Any]:
+        """上传本地文件到 115 指定目录。
+
+        现代 115 上传走阿里云 OSS + ECDH-AES 加密，本项目不自己实现，
+        桥接 pip 包 p115client（含 p115oss/p115cipher，已实现全套加密）。
+        用本实例已登录的 cookies 构造一个临时 p115client.P115Client 调用，
+        不与本实例的 httpx 会话抢用同一条连接。
+
+        :return: p115client 的响应，成功时含 data.file_id / data.pick_code；
+                 失败时 state=False。异常向上抛。
+        """
+        import p115client as _p115pkg  # 延迟导入，避免未安装时影响其余功能
+        if not self.cookies:
+            raise RuntimeError("115 未登录，无法上传")
+        up_client = _p115pkg.P115Client(self.cookies)
+        resp = up_client.upload_file(
+            local_path,
+            pid=target_cid,
+            filename=filename or Path(local_path).name,
+        )
+        if isinstance(resp, dict) and not resp.get("state"):
+            logger.warning("115 上传失败: %s", resp)
+        return resp
 
 
 def generate_qrcode_base64(image_bytes: bytes) -> str:
