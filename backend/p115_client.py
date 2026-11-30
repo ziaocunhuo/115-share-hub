@@ -378,23 +378,116 @@ class P115Client:
         resp = self.client.post(url, data=data)
         return resp.json()
     
+    @staticmethod
+    def _normalize_proapi_item(raw: Dict[str, Any]) -> Dict[str, Any]:
+        """把 proapi ufile/files 的条目归一化成 webapi /files 的字段风格。
+
+        proapi → webapi 字段对照：
+            fn  → n      （文件名）
+            fs  → s      （大小）
+            sha1→ sha    （sha1）
+            fc  → 目录判定（"0"=目录 "1"=文件），目录的 fid 即 cid
+        目录条目按 webapi 语义补 cid、去掉 fid；文件条目补 is_directory=0。
+        """
+        item: Dict[str, Any] = dict(raw)
+        if "n" not in item and "fn" in item:
+            item["n"] = item["fn"]
+        if "s" not in item and "fs" in item:
+            item["s"] = item["fs"]
+        if "sha" not in item and "sha1" in item:
+            item["sha"] = item["sha1"]
+        is_dir = str(item.get("fc", "")) == "0"
+        item["is_directory"] = 1 if is_dir else 0
+        if is_dir:
+            item["cid"] = str(item.get("fid") or item.get("cid") or "")
+            item.pop("fid", None)
+        else:
+            item["fid"] = str(item.get("fid") or "")
+        return item
+
+    @staticmethod
+    def _normalize_update_item(raw: Dict[str, Any]) -> Dict[str, Any]:
+        """把 `android/files/update` 的条目归一化成 webapi /files 的字段风格。
+
+        字段对照：
+            file_name  → n   （文件名）
+            file_size  → s   （大小）
+            sha1       → sha
+            file_category "0"=目录 "1"=文件；目录的 category_id 即 cid，
+                          目录名在 category_name（不是 file_name）
+        """
+        item: Dict[str, Any] = dict(raw)
+        is_dir = str(item.get("file_category", "")) == "0"
+        if "n" not in item:
+            if is_dir and item.get("category_name"):
+                item["n"] = item["category_name"]
+            elif "file_name" in item:
+                item["n"] = item["file_name"]
+        if "s" not in item and "file_size" in item:
+            item["s"] = item["file_size"]
+        if "sha" not in item and "sha1" in item:
+            item["sha"] = item["sha1"]
+        item["is_directory"] = 1 if is_dir else 0
+        if is_dir:
+            item["cid"] = str(item.get("category_id") or "")
+            item.pop("fid", None)
+        else:
+            item["fid"] = str(item.get("file_id") or "")
+        return item
+
     def list_files(self, cid: str = "0", offset: int = 0, limit: int = 100) -> Dict[str, Any]:
-        """列出文件"""
-        url = f"{self.BASE_URL}/files"
+        """列出文件（返回 webapi /files 风格：{state, count, data:[...]}）。
+
+        注意（2026-11-30 实测）：所有列目录的老端点都已下线（HTTP 405）：
+            GET webapi.115.com/files
+            GET proapi.115.com/android/2.0/ufile/files
+            POST 同上两个
+        现役可用端点只有：
+            GET proapi.115.com/android/files/update
+                ?cid=&offset=&limit=&show_dir=1&aid=1&cur=1
+        返回 {state, count, data:[...]}，字段名与 webapi 不同，
+        由 _normalize_update_item 归一化后再返回，
+        下游（scan_videos / _ensure_dir / _top_ids / /api/directories）无需改动。
+        """
+        url = f"{self.PRO_API_URL}/android/files/update"
         params = {
             "cid": cid,
             "offset": offset,
             "limit": limit,
-            "show_dir": "1"
+            "show_dir": 1,
+            "aid": 1,
+            "cur": 1,
         }
         resp = self.client.get(url, params=params)
-        return resp.json()
+        try:
+            payload = resp.json()
+        except ValueError:
+            payload = {}
+        if payload.get("state"):
+            raw = payload.get("data") or []
+            data = [self._normalize_update_item(it) for it in raw if isinstance(it, dict)]
+            return {
+                "state": True,
+                "count": payload.get("count", len(data)),
+                "data": data,
+            }
+        # 主端点异常时退回老端点（万一 115 恢复）
+        try:
+            wb = self.client.get(f"{self.BASE_URL}/files", params={
+                "cid": cid, "offset": offset, "limit": limit, "show_dir": "1"})
+            wbj = wb.json()
+            if wbj.get("state"):
+                return wbj
+        except Exception:
+            pass
+        return {"state": False, "error": payload.get("error") or "列目录失败",
+                "errno": payload.get("errno"), "data": []}
 
     def list_all_files(self, cid: str = "0") -> List[Dict[str, Any]]:
-        """递归/分页拉取某目录下全部文件与目录（自动翻页）。"""
+        """拉取某目录下全部文件与目录（自动翻页）。"""
         all_items: List[Dict[str, Any]] = []
         offset = 0
-        limit = 1000
+        limit = 100
         while True:
             r = self.list_files(cid=cid, offset=offset, limit=limit)
             if not r.get("state"):
@@ -403,26 +496,54 @@ class P115Client:
             if not isinstance(data, list) or not data:
                 break
             all_items.extend(data)
+            total = r.get("count")
+            if isinstance(total, int) and offset + len(data) >= total:
+                break
             if len(data) < limit:
                 break
-            offset += limit
+            offset += len(data)
         return all_items
 
     def list_my_shares(self, offset: int = 0, limit: int = 100) -> Dict[str, Any]:
         """列出当前账号的链接分享（对应网页「我的分享」）。
 
-        实测端点：GET /share/slist?user_id=<uid>&offset=&limit=
+        端点：GET proapi.115.com/android/2.0/share/slist?user_id=<uid>&offset=&limit=
         返回顶层结构 {state, count, list:[...]}, list 元素关键字段：
           share_code / share_title / share_state(1正常 6违规 7已过期) /
-          share_state_text / have_vio_file(1=内含违规文件) / snap_id / create_time
+          have_vio_file(1=内含违规文件) / snap_id / create_time
+
+        注意（2026-11-30 实测）：**必须用 proapi 端点**，webapi 的 /share/slist
+        不返回 have_vio_file 字段 —— 用 webapi 时违规监控永远扫不到任何违规分享
+        （share_state 全是 1，have_vio_file 字段整个不存在）。proapi 的 share_state
+        是字符串，故按字符串取值并补 share_state_text。
         """
-        url = f"{self.BASE_URL}/share/slist"
+        url = f"{self.PRO_API_URL}/android/2.0/share/slist"
         params = {"user_id": self._user_id(), "offset": offset, "limit": limit}
-        resp = self.client.get(url, params=params)
         try:
-            return resp.json()
-        except ValueError:
-            return {"state": False, "error": resp.text[:200]}
+            resp = self.client.get(url, params=params)
+            data = resp.json()
+        except Exception as e:
+            logger.warning(f"proapi share/slist 请求失败: {e!r}")
+            return {"state": False, "error": str(e)}
+        if not data.get("state"):
+            # proapi 挂了退回 webapi（但 webapi 无 have_vio_file）
+            try:
+                resp = self.client.get(f"{self.BASE_URL}/share/slist", params=params)
+                return resp.json()
+            except ValueError:
+                return {"state": False, "error": resp.text[:200]}
+        for s in data.get("list") or []:
+            if not isinstance(s, dict):
+                continue
+            st = str(s.get("share_state") or "")
+            if int(s.get("have_vio_file") or 0) == 1:
+                # APP「链接分享」页把内含违规文件的分享标红「违规」，
+                # 此时 share_state 仍是 1（正常）。只改展示文案，share_state 保持原值
+                # （state_counts 统计要用真值，清理判定另有 have_vio_file 分支）。
+                s["share_state_text"] = "违规"
+            elif s.get("share_state_text") is None:
+                s["share_state_text"] = {"1": "正常", "6": "违规", "7": "已过期"}.get(st, st)
+        return data
 
     def list_all_my_shares(self) -> List[Dict[str, Any]]:
         """分页拉取账号全部历史分享。"""
@@ -492,6 +613,26 @@ class P115Client:
         if isinstance(resp, dict) and not resp.get("state"):
             logger.warning("115 上传失败: %s", resp)
         return resp
+
+    @staticmethod
+    def clear_user_key_cache():
+        """清掉 p115client 本地缓存的 user_key。
+
+        user_key 缓存在 ~/.p115client.cache.d/userkey_stable_points.json，
+        p115client 的 user_key 是 @locked_cacheproperty：缓存命中就直接用，
+        只有 KeyError 才重新向服务端拉取。上传接口偶发 401 时清一次缓存，
+        下次重试就会取新的 key。
+        """
+        try:
+            from p115client.util import UID_TO_USER_KEY
+            uid = None
+            for k in list(UID_TO_USER_KEY.keys()):
+                uid = k
+            if uid is not None:
+                UID_TO_USER_KEY.discard([uid])
+                logger.info("已清除 115 user_key 缓存: %s", uid)
+        except Exception:
+            logger.warning("清除 user_key 缓存失败", exc_info=True)
 
     def get_share_download_url(self, share_code: str, receive_code: str,
                                 file_id: str) -> str:

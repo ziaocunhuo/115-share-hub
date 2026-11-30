@@ -205,6 +205,27 @@ class ShareLinkModel:
             return dict(row) if row else None
     
     @staticmethod
+    def find_by_file(file_name: str, file_sha: Optional[str] = None,
+                     notes_prefix: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """按文件名(+SHA1)找已有记录。整理重跑时用来做幂等，避免插重复行。
+
+        :param notes_prefix: notes 前缀过滤（如 '整理分享自动生成'）
+        :return: 最近一条匹配记录，无匹配返回 None
+        """
+        sql = "SELECT * FROM share_links WHERE file_name = ?"
+        args: List[Any] = [file_name]
+        if file_sha:
+            sql += " AND file_sha = ?"
+            args.append(file_sha)
+        if notes_prefix:
+            sql += " AND notes LIKE ?"
+            args.append(notes_prefix + "%")
+        sql += " ORDER BY id DESC LIMIT 1"
+        with get_db() as conn:
+            row = conn.execute(sql, args).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
     def update(
         id: int,
         status: Optional[str] = None,
@@ -329,6 +350,17 @@ class ShareLinkModel:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    @staticmethod
+    def get_share_codes_by_notes_prefix(notes_prefix: str) -> set:
+        """按 notes 前缀取出所有分享码（整理产出的分享用它做保护白名单）。"""
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT my_share_code FROM share_links "
+                "WHERE notes LIKE ? AND my_share_code IS NOT NULL AND my_share_code <> ''",
+                (notes_prefix + "%",)
+            ).fetchall()
+            return {r[0] for r in rows}
+
 
 class TaskModel:
     """任务模型"""
@@ -429,31 +461,47 @@ class MediaModel:
                season: Optional[int] = None, episode: Optional[int] = None,
                source_link_id: Optional[int] = None, source_name: Optional[str] = None,
                strm_path: Optional[str] = None, strm_name: Optional[str] = None,
-               file_size: Optional[int] = None, identify_source: str = "regex") -> int:
-        """按 (name, season, episode, category) 去重入库；已存在则更新。"""
+               file_size: Optional[int] = None, identify_source: str = "regex",
+               poster_url: Optional[str] = None, overview: Optional[str] = None,
+               rating: Optional[float] = None, tmdb_id: Optional[str] = None) -> int:
+        """按 (name, season, episode, category) 去重入库；已存在则更新。
+
+        poster_url/overview/rating/tmdb_id 为 None 时不触碰（保留旧值）；
+        UPDATE 分支仅在值非空时写入，避免刮削失败的空串覆盖掉已有封面。
+        """
         with get_db() as conn:
             row = conn.execute(
                 "SELECT id FROM media_items WHERE name=? AND category=? AND IFNULL(season,0)=IFNULL(?,0) AND IFNULL(episode,0)=IFNULL(?,0)",
                 (name, category, season, episode),
             ).fetchone()
             if row:
-                conn.execute("""
-                    UPDATE media_items SET original_name=IFNULL(?, original_name),
-                        year=IFNULL(?, year), source_link_id=IFNULL(?, source_link_id),
-                        source_name=IFNULL(?, source_name), strm_path=IFNULL(?, strm_path),
-                        strm_name=IFNULL(?, strm_name), file_size=IFNULL(?, file_size),
-                        identify_source=?, in_library=1, updated_at=CURRENT_TIMESTAMP
-                    WHERE id=?
-                """, (source_name, year, source_link_id, source_name, strm_path,
-                      strm_name, file_size, identify_source, row["id"]))
+                sets = ["original_name=IFNULL(?, original_name)", "year=IFNULL(?, year)",
+                        "source_link_id=IFNULL(?, source_link_id)",
+                        "source_name=IFNULL(?, source_name)", "strm_path=IFNULL(?, strm_path)",
+                        "strm_name=IFNULL(?, strm_name)", "file_size=IFNULL(?, file_size)",
+                        "identify_source=?", "in_library=1", "updated_at=CURRENT_TIMESTAMP"]
+                vals = [source_name, year, source_link_id, source_name, strm_path,
+                        strm_name, file_size, identify_source]
+                if poster_url:
+                    sets.append("poster_url=?"); vals.append(poster_url)
+                if overview:
+                    sets.append("overview=?"); vals.append(overview)
+                if rating:
+                    sets.append("rating=?"); vals.append(rating)
+                if tmdb_id:
+                    sets.append("tmdb_id=?"); vals.append(tmdb_id)
+                vals.append(row["id"])
+                conn.execute(f"UPDATE media_items SET {', '.join(sets)} WHERE id=?", vals)
                 return row["id"]
             cur = conn.execute("""
                 INSERT INTO media_items
                 (name, original_name, year, category, season, episode, source_link_id,
-                 source_name, strm_path, strm_name, file_size, identify_source)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                 source_name, strm_path, strm_name, file_size, identify_source,
+                 poster_url, overview, rating, tmdb_id)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (name, source_name, year, category, season, episode, source_link_id,
-                  source_name, strm_path, strm_name, file_size, identify_source))
+                  source_name, strm_path, strm_name, file_size, identify_source,
+                  poster_url or "", overview or "", rating or 0, tmdb_id or ""))
             return cur.lastrowid
 
     @staticmethod

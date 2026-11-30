@@ -14,10 +14,11 @@ import os
 import re
 import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
 from p115_client import P115Client
-from database import TaskModel, SettingsModel
+from database import TaskModel, SettingsModel, ShareLinkModel, file_fingerprint
 from ai_service import regex_parse, VIDEO_EXT
 import tmdb_service
 
@@ -38,13 +39,101 @@ _QUALITY_TAGS = [
 ]
 
 
-def _extract_quality(name: str) -> str:
-    tags = [label for label, pat in _QUALITY_TAGS if pat.search(name)]
-    return " ".join(tags)
+def _extract_quality(*names: str) -> str:
+    """从文件名（和父目录名）提取画质标签。
+
+    源目录常见「剧名 (年份)【4K DV】/S01E01.mkv」——画质只写在父目录里，
+    文件名本身没有。只看文件名会丢标签，导致作品目录里全是无画质的裸集名。
+    """
+    joined = " ".join(n for n in names if n)
+    return " ".join(label for label, pat in _QUALITY_TAGS if pat.search(joined))
+
+
+# 同集多版本时的画质优先级（分数高者胜）
+_QUALITY_RANK = {"DV": 6, "HDR": 5, "4K": 4, "BluRay": 3, "WEB-DL": 2, "1080p": 1, "720p": 0}
+
+
+def _quality_rank(info: Dict[str, Any]) -> int:
+    """画质评分：标签集合加权求和，用于同集多版本择优。"""
+    tags = set((info.get("quality") or "").split())
+    return sum(_QUALITY_RANK.get(t, 1) for t in tags)
 
 
 def _safe_name(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', " ", s).strip(" .")
+
+
+# ---------- 命名模板（魔法变量） ----------
+# 作品目录/文件名按模板渲染，支持的变量见 _TEMPLATE_VARS。
+# 默认目录模板产出 `美人图 (2008) {tmdb-60192}` 这种带 TMDB 标记的名字：
+# 标记留在文件名里，刮削工具（Emby/媒体库）可据此精准匹配，且同名作品不会混淆。
+DEFAULT_DIR_TEMPLATE = "{title} ({year}) {tmdb-id}"
+DEFAULT_EPISODE_TEMPLATE = "{title} S{sxx}E{exx}【{quality}】"
+DEFAULT_MOVIE_TEMPLATE = "{title} ({year})【{quality}】"
+
+# 模板里可用的魔法变量
+_TEMPLATE_VARS = {
+    "title": "作品标题",
+    "year": "年份（无则 Unknown）",
+    "tmdb-id": "TMDB ID，渲染成 {tmdb-60192}",
+    "quality": "画质标签（4K/DV/HDR…）",
+    "sxx": "季号 2 位（01）",
+    "exx": "集号 2 位（01）",
+    "ext": "扩展名（不含点）",
+    "category": "类型（movie/tv）",
+}
+
+
+def _tmdb_marker(info: Dict[str, Any]) -> str:
+    """渲染 TMDB 标记：{tmdb-60192}。没有 tmdb_id 时返回空串。"""
+    tid = info.get("tmdb_id")
+    if not tid:
+        return ""
+    return f"{{tmdb-{tid}}}"
+
+
+def render_template(template: str, info: Dict[str, Any], ext: str = "") -> str:
+    """按模板渲染作品目录名/文件名。
+
+    未知变量原样保留（便于用户自定义标记），空值退化为 Unknown / 留空。
+    """
+    year = info.get("year") or "Unknown"
+    season = int(info.get("season") or 1)
+    episode = int(info.get("episode") or 1)
+    values = {
+        "title": info.get("title") or "",
+        "year": str(year),
+        "tmdb-id": _tmdb_marker(info),
+        "quality": info.get("quality") or "",
+        "sxx": f"{season:02d}",
+        "exx": f"{episode:02d}",
+        "ext": (ext or "").lower(),
+        "category": info.get("category") or "",
+    }
+    out = template or ""
+    for k, v in values.items():
+        out = out.replace("{" + k + "}", v)
+    # 折叠多余空白 + 收拾空标记留下的多余空格（"标题 () {tmdb-}" 之类）
+    out = re.sub(r"[ \t]{2,}", " ", out).strip()
+    out = re.sub(r"\(\s*\)", "()", out)
+    # 画质为空时去掉空标签 【】
+    out = re.sub(r"【\s*】", "", out)
+    return _safe_name(out)
+
+
+def _dir_template() -> str:
+    t = (SettingsModel.get("lib_dir_template") or "").strip()
+    return t or DEFAULT_DIR_TEMPLATE
+
+
+def _episode_template() -> str:
+    t = (SettingsModel.get("lib_episode_template") or "").strip()
+    return t or DEFAULT_EPISODE_TEMPLATE
+
+
+def _movie_template() -> str:
+    t = (SettingsModel.get("lib_movie_template") or "").strip()
+    return t or DEFAULT_MOVIE_TEMPLATE
 
 
 def _is_video(name: str) -> bool:
@@ -62,15 +151,16 @@ def _item_id(item: Dict[str, Any]) -> str:
 
 def scan_videos(client: P115Client, root_cid: str, root_path: str = "",
                 errors: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """递归扫描某目录下所有视频文件，返回 [{name, fid, size, path, sha}]。
+    """递归扫描某目录下所有视频文件，返回 [{name, fid, size, path, sha, parent_name}]。
 
     :param errors: 可选收集器，扫描失败的目录路径会追加进来（用于区分「空目录」与「API 异常」）。
     """
     found: List[Dict[str, Any]] = []
-    stack = [(root_cid, root_path or root_cid)]
+    # (cid, 路径, 父目录名)
+    stack = [(root_cid, root_path or root_cid, "")]
     visited = set()
     while stack:
-        cid, path = stack.pop()
+        cid, path, parent_name = stack.pop()
         if cid in visited:
             continue
         visited.add(cid)
@@ -87,29 +177,41 @@ def scan_videos(client: P115Client, root_cid: str, root_path: str = "",
                 continue
             cur_path = f"{path}/{name}" if path else name
             if _is_dir(it):
-                stack.append((_item_id(it), cur_path))
+                stack.append((_item_id(it), cur_path, name))
             elif _is_video(name):
                 found.append({
                     "name": name,
                     "fid": str(it.get("fid")),
                     "size": it.get("s", 0),
                     "path": cur_path,
+                    "parent_name": parent_name,
                     "sha": (it.get("sha") or "").upper(),
                 })
     return found
 
 
-async def identify_file(client: P115Client, name: str) -> Optional[Dict[str, Any]]:
-    """识别单个视频：regex 解析标题/季集/年份 + TMDB 中文刮削。"""
-    base = regex_parse(name)
-    quality = _extract_quality(name)
+async def identify_file(client: P115Client, name: str,
+                        parent_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """识别单个视频：regex 解析标题/季集/年份 + TMDB 中文刮削。
+
+    :param parent_name: 父目录名。源目录常见「父目录=剧名(年份)，文件=裸集号」，
+        文件名本身没剧名时用它兜底（否则每集被当成独立作品）。
+    :return: 识别结果；标题为空（只有集号/纯年份，猜不出作品）时返回 None，由调用方跳过。
+    """
+    base = regex_parse(name, fallback_title=parent_name)
+    quality = _extract_quality(name, parent_name or "")
+    # 猜不出真实标题 → 不硬凑作品名（否则生成 "S01E01 (Unknown)" 这种空壳作品文件夹）
+    if not base.get("title"):
+        return None
     # TMDB 取中文名/年份
     tmdb = None
     if tmdb_service.tmdb_enabled():
         tmdb = await tmdb_service.scrape(base["title"], base.get("year"), base.get("category"))
     if tmdb:
         title = tmdb.get("name") or base["title"]
-        year = tmdb.get("year") or base.get("year")
+        # 年份：原文件/父目录的年份优先，TMDB 年份只在原文件没年份时用，
+        # 且未来年份（> 当前年+1）不可信，不采纳。
+        year = base.get("year") or _plausible_year(tmdb.get("year"))
         category = "tv" if tmdb.get("media_type") == "tv" else base["category"]
         season = base.get("season")
         episode = base.get("episode")
@@ -129,35 +231,78 @@ async def identify_file(client: P115Client, name: str) -> Optional[Dict[str, Any
         "episode": episode,
         "quality": quality,
         "tmdb_id": (tmdb or {}).get("tmdb_id"),
+        "poster_url": (tmdb or {}).get("poster_url") or "",
+        "overview": (tmdb or {}).get("overview") or "",
+        "rating": (tmdb or {}).get("rating") or 0,
     }
 
 
+def _plausible_year(year: Any) -> Optional[int]:
+    """过滤不可信年份：非数字、非 1900-2100、未来年份都丢。"""
+    try:
+        y = int(year)
+    except (TypeError, ValueError):
+        return None
+    if y < 1900 or y > datetime.now().year + 1:
+        return None
+    return y
+
+
 def _group_key(info: Dict[str, Any]) -> str:
-    """作品分组键：电影按 title+year；剧集按 title+year（同剧多集合并）。"""
+    """作品分组键：有 tmdb_id 用它（同一作品不同集/不同源必然一致）；
+    否则按 category+title+year（剧集同剧多季也合并）。"""
+    tmdb_id = info.get("tmdb_id")
+    if tmdb_id:
+        return f"tmdb:{tmdb_id}"
     return f"{info['category']}|{info['title']}|{info.get('year') or ''}"
 
 
 def _work_folder_name(info: Dict[str, Any]) -> str:
-    year = info.get("year") or "Unknown"
-    return _safe_name(f"{info['title']} ({year})")
+    """作品目录名：默认 `标题 (年份) {tmdb-60192}`，模板可在设置里改。"""
+    return render_template(_dir_template(), info)
 
 
 def _episode_file_name(info: Dict[str, Any], ext: str) -> str:
-    # Emby 通用标准：集文件名不带年份（年份已在作品目录名 Title (Year) 里）。
-    # 格式: {title} S{NN}E{MM}【画质】.ext
-    se = f"S{int(info.get('season') or 1):02d}E{int(info.get('episode') or 1):02d}"
-    qual = f"【{info['quality']}】" if info.get("quality") else ""
-    return _safe_name(f"{info['title']} {se}{qual}.{ext}")
+    """剧集文件名：默认 `标题 S01E01【4K DV】.mkv`（Emby 通用标准，集名不带年份）。"""
+    return render_template(_episode_template(), info, ext) + f".{ext}"
 
 
 def _movie_file_name(info: Dict[str, Any], ext: str) -> str:
-    year = info.get("year") or "Unknown"
-    qual = f"【{info['quality']}】" if info.get("quality") else ""
-    return _safe_name(f"{info['title']} ({year}){qual}.{ext}")
+    """电影文件名：默认 `标题 (年份)【4K HDR】.mkv`。"""
+    return render_template(_movie_template(), info, ext) + f".{ext}"
 
 
 def _ext(name: str) -> str:
     return name.rsplit(".", 1)[-1].lower() if "." in name else "mp4"
+
+
+def _fold_stem(name: str) -> str:
+    """作品目录名去掉 TMDB 标记后的「标题 (年份)」部分，用于匹配旧目录。
+
+    旧版整理产出的是 `美人图 (2008)`，新版模板产出 `美人图 (2008) {tmdb-60192}`。
+    两者是同一个作品，匹配时要把 `{tmdb-...}` 标记剥掉再比。
+    """
+    return re.sub(r"\s*\{tmdb-[^}]*\}", "", name or "").strip()
+
+
+def _match_existing_work_dir(client: P115Client, library_cid: str,
+                             wanted: str) -> Optional[str]:
+    """在视频根目录里找同名作品目录（忽略 TMDB 标记差异），返回其 cid。
+
+    重跑整理时源目录里往往还是同一批文件（复制品），目标作品目录已经存在。
+    若不匹配就会新建出第二个 `无声的回响 (2026) {tmdb-xxx}` 目录，作品被拆散。
+    """
+    stem = _fold_stem(wanted)
+    try:
+        for it in client.list_all_files(library_cid):
+            if not _is_dir(it):
+                continue
+            name = it.get("n") or it.get("name") or ""
+            if name == wanted or _fold_stem(name) == stem:
+                return _item_id(it)
+    except Exception:
+        logger.exception("查找已有作品目录失败: %s", wanted)
+    return None
 
 
 async def organize_and_share(
@@ -165,13 +310,15 @@ async def organize_and_share(
     client: Optional[P115Client],
     source_cids: List[str],
     library_cid: str,
-    dry_run: bool = True,
+    dry_run: bool = False,
+    delete_after: bool = False,
 ):
     """模块 B 主流程。
 
     :param source_cids: 待扫描的源目录 cid 列表
     :param library_cid: 视频根目录 cid（整理后的作品文件夹放这里）
     :param dry_run: True=只扫描+识别+打印整理/分享清单，不实际执行
+    :param delete_after: True=分享成功后删除作品文件夹（=删源）；默认保留
     """
     if not client:
         TaskModel.update(task_id, status="failed", message="未登录 115 账号")
@@ -193,7 +340,7 @@ async def organize_and_share(
     identified: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
     for idx, v in enumerate(all_videos):
-        info = await identify_file(client, v["name"])
+        info = await identify_file(client, v["name"], parent_name=v.get("parent_name"))
         if not info or not info.get("title"):
             skipped.append(v)
         else:
@@ -207,18 +354,78 @@ async def organize_and_share(
     for item in identified:
         groups[_group_key(item["info"])].append(item)
 
+    # 同一作品内去重：sha 相同 = 同一份文件的多个副本（源目录常见「剧名(年份)」被复制成
+    # 多个目录，每个目录再存一份全集）→ 只保留一个，其余跳过，避免作品目录里出现
+    # "S01E01 (2).mkv" 这种重复集。
+    dup_skipped: List[Dict[str, Any]] = []
+    seen_sha: Dict[str, set] = defaultdict(set)
+    for gkey, members in groups.items():
+        kept: List[Dict[str, Any]] = []
+        for m in members:
+            sha = (m.get("sha") or "").upper()
+            if sha and sha in seen_sha[gkey]:
+                dup_skipped.append(m)
+                continue
+            if sha:
+                seen_sha[gkey].add(sha)
+            kept.append(m)
+        groups[gkey] = kept
+    groups = {k: v for k, v in groups.items() if v}
+
+    # 同一集存在多个不同版本（如 WEB-DL 版 + DV 版）→ 只留画质最好的一个。
+    # 否则整理后作品目录里会出现 "S01E11【4K WEB-DL】" 和 "S01E11【4K DV】" 两个同集文件。
+    # 只对剧集生效：电影分组内多文件通常是不同版本，各留各的。
+    ver_skipped: List[Dict[str, Any]] = []
+    for gkey, members in groups.items():
+        if (members[0]["info"].get("category") or "") != "tv":
+            continue
+        by_ep: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
+        for m in members:
+            info = m["info"]
+            by_ep[(info.get("season"), info.get("episode"))].append(m)
+        kept: List[Dict[str, Any]] = []
+        for key, lst in by_ep.items():
+            if len(lst) == 1:
+                kept.extend(lst)
+                continue
+            # 画质优先；画质相同则文件大的优先（通常是更完整版本）
+            best = max(lst, key=lambda m: (_quality_rank(m["info"]), int(m.get("size") or 0)))
+            kept.append(best)
+            for m in lst:
+                if m is not best:
+                    ver_skipped.append(m)
+        groups[gkey] = kept
+
     # 生成预演/执行计划
     plan = []
+    used_folders: Dict[str, int] = {}
     for gkey, members in groups.items():
         info = members[0]["info"]
         folder = _work_folder_name(info)
+        # 不同分组可能算出同一个作品目录名（如 TMDB 刮削偶发失败 → 同一剧被拆两组），
+        # 加 " (2)" 后缀区分，避免执行时两个作品抢同一个 115 目录。
+        if folder in used_folders:
+            used_folders[folder] += 1
+            folder = f"{folder} ({used_folders[folder]})"
+        else:
+            used_folders[folder] = 1
         files_plan = []
+        used_names: Dict[str, int] = {}
         for m in members:
             m_info = m["info"]  # 集号/画质逐集不同，用各文件自己的 info
             ext = _ext(m["name"])
             new_name = (_episode_file_name(m_info, ext) if m_info["category"] == "tv"
                         else _movie_file_name(m_info, ext))
-            files_plan.append({"from": m["path"], "fid": m["fid"], "to": new_name})
+            # 同组重名（不同压制版本的同一集）→ 加 " (2)" 后缀，避免 115 移入同目录冲突
+            if new_name in used_names:
+                used_names[new_name] += 1
+                stem, e = os.path.splitext(new_name)
+                new_name = f"{stem} ({used_names[new_name]}){e}"
+            else:
+                used_names[new_name] = 1
+            files_plan.append({"from": m["path"], "fid": m["fid"], "to": new_name,
+                               "size": m.get("size") or 0, "sha": m.get("sha") or "",
+                               "info": m_info})
         plan.append({
             "work": folder,
             "category": info["category"],
@@ -229,48 +436,81 @@ async def organize_and_share(
         })
 
     summary_msg = (f"扫描 {len(all_videos)} 视频，识别成功 {len(identified)}，"
-                   f"识别失败跳过 {len(skipped)}，归并为 {len(plan)} 个作品")
+                   f"识别失败跳过 {len(skipped)}，重复副本跳过 {len(dup_skipped)}，"
+                   f"同集多版本跳过 {len(ver_skipped)}，"
+                   f"归并为 {len(plan)} 个作品")
     TaskModel.update(task_id, message=summary_msg + ("（预演，未执行）" if dry_run else ""))
 
     if dry_run:
         TaskModel.update(task_id, status="completed", progress=len(all_videos),
                          message=summary_msg + "；预演完成，未实际整理/分享/删除",
                          result=json.dumps({"dry_run": True, "plan": plan,
-                                            "skipped": [s["path"] for s in skipped]},
-                                           ensure_ascii=False))
+                                            "skipped": [s["path"] for s in skipped],
+                                            "duplicates": [s["path"] for s in dup_skipped],
+                                            "version_skipped": [s["path"] for s in ver_skipped]},
+                                           ensure_ascii=False),
+                        )
         return
 
     # 正式执行
     share_ok, share_fail = 0, 0
+    dup_in_target = 0
     details = []
     for pi, p in enumerate(plan):
         work_folder = p["work"]
         TaskModel.update(task_id, message=f"整理作品 {pi+1}/{len(plan)}: {work_folder}")
         try:
-            # 1. 在视频根目录建作品文件夹
-            mkdir_r = client.create_directory(work_folder, parent_cid=library_cid)
-            work_cid = (mkdir_r or {}).get("cid") or (mkdir_r or {}).get("file_id")
-            if not work_cid and isinstance((mkdir_r or {}).get("data"), dict):
-                work_cid = mkdir_r["data"].get("cid")
-            if not work_cid:
-                # 可能已存在：列出根目录找同名
+            # 1. 作品文件夹：优先复用已存在的同名目录（忽略 TMDB 标记差异），
+            #    否则新建。重跑整理时源目录里往往还是同一批文件，复用可避免作品被拆成两个目录。
+            existing_cid = _match_existing_work_dir(client, library_cid, work_folder)
+            existing_name = ""
+            if existing_cid:
                 for it in client.list_all_files(library_cid):
-                    if (it.get("n") or it.get("name")) == work_folder and _is_dir(it):
-                        work_cid = _item_id(it); break
+                    if _is_dir(it) and _item_id(it) == existing_cid:
+                        existing_name = it.get("n") or it.get("name") or ""
+                        break
+            work_cid = existing_cid
+            reused = bool(work_cid)
+            if not work_cid:
+                mkdir_r = client.create_directory(work_folder, parent_cid=library_cid)
+                work_cid = (mkdir_r or {}).get("cid") or (mkdir_r or {}).get("file_id")
+                if not work_cid and isinstance((mkdir_r or {}).get("data"), dict):
+                    work_cid = mkdir_r["data"].get("cid")
             if not work_cid:
                 share_fail += 1
-                details.append({"work": work_folder, "error": "建目录失败", "resp": mkdir_r})
+                details.append({"work": work_folder, "error": "建目录失败"})
                 continue
             await asyncio.sleep(MOVE_INTERVAL)
 
-            # 2. 逐个 move + rename 到作品文件夹
+            # 2. 目录名升级到新模板（旧的 `标题 (年份)` → `标题 (年份) {tmdb-xxx}`）
+            if existing_name != work_folder:
+                client.rename_file(work_cid, work_folder)
+                await asyncio.sleep(MOVE_INTERVAL)
+
+            # 3. 逐个 move + rename 到作品文件夹
+            #    先取目标目录已有文件的 sha：源目录里常残留同内容的「复制品」，
+            #    直接 move 进去会撞名，115 自动加 " (1)" 后缀 → 作品目录出现重复文件、
+            #    STRM 也跟着翻倍。sha 已在目标目录里的直接跳过，不再 move。
+            existing_shas = set()
+            for it in client.list_all_files(work_cid):
+                if _is_dir(it):
+                    continue
+                sha = (it.get("sha") or it.get("sha1") or "").upper()
+                if sha:
+                    existing_shas.add(sha)
             for fp in p["files"]:
+                sha = (fp.get("sha") or "").upper()
+                if sha and sha in existing_shas:
+                    dup_in_target += 1
+                    continue
                 client.move_file(work_cid, [fp["fid"]])
                 await asyncio.sleep(MOVE_INTERVAL)
                 client.rename_file(fp["fid"], fp["to"])
                 await asyncio.sleep(MOVE_INTERVAL)
+                if sha:
+                    existing_shas.add(sha)
 
-            # 3. 对作品文件夹生成永久分享
+            # 4. 对作品文件夹生成永久分享
             TaskModel.update(task_id, message=f"生成分享: {work_folder}")
             sh = client.create_share([str(work_cid)], share_duration=-1)
             if not sh.get("state"):
@@ -283,23 +523,189 @@ async def organize_and_share(
             pwd = "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
             client.update_share(sc, receive_code=pwd, share_duration=-1, auto_fill_recvcode=1)
             share_link = f"https://115.com/s/{sc}?password={pwd}"
+            # 登记到 share_links 表：审核监控（monitor_audit_status）只认这张表，
+            # 不登记的话这个分享永远不会被审核/违规自动取消。
+            _register_share(sc, share_link, pwd, work_folder, len(p["files"]))
             share_ok += 1
             details.append({"work": work_folder, "share_link": share_link,
-                            "share_code": sc, "files": len(p["files"])})
+                            "share_code": sc, "files": len(p["files"]), "reused": reused,
+                            "skipped_dup": dup_in_target})
 
-            # 4. 分享成功后删除作品文件夹（用户授权：直接删不恢复）
-            client.delete_files([str(work_cid)])
-            await asyncio.sleep(SHARE_INTERVAL)
+            # 5. 为作品目录里的每个文件建记录 + 生成 STRM（上传到 115 媒体库目录）
+            #    用作品目录的实际内容（而非计划），重跑整理时已存在的文件也能补上 STRM。
+            final_files = _list_work_files(client, work_cid)
+            strm_ok = _register_files_and_strm(sc, share_link, pwd, final_files, p["files"])
+            details[-1]["strm"] = strm_ok
+
+            # 6. 分享成功后按配置删除作品文件夹（delete_after=True 才会删源）
+            if delete_after:
+                client.delete_files([str(work_cid)])
+                await asyncio.sleep(SHARE_INTERVAL)
         except Exception as e:
             logger.exception(f"整理作品失败 {work_folder}: {e}")
             share_fail += 1
             details.append({"work": work_folder, "error": str(e)})
 
     TaskModel.update(task_id, status="completed", progress=len(all_videos),
-                     message=f"完成：分享成功 {share_ok}，失败 {share_fail}，识别失败跳过 {len(skipped)}",
+                     message=f"完成：分享成功 {share_ok}，失败 {share_fail}，"
+                             f"识别失败跳过 {len(skipped)}，重复副本跳过 {len(dup_skipped)}，"
+                             f"同集多版本跳过 {len(ver_skipped)}，"
+                             f"目标已存在同名内容跳过 {dup_in_target}",
                      result=json.dumps({"share_ok": share_ok, "share_fail": share_fail,
+                                        "deleted_source": bool(delete_after),
                                         "skipped": [s["path"] for s in skipped],
+                                        "duplicates": [s["path"] for s in dup_skipped],
+                                        "version_skipped": [s["path"] for s in ver_skipped],
                                         "details": details}, ensure_ascii=False))
+
+
+def _register_share(share_code: str, share_link: str, receive_code: str,
+                    work_folder: str, file_count: int):
+    """把整理分享登记进 share_links 表。
+
+    不登记的话 monitor_audit_status（审核监控）看不见这个分享码，
+    分享被判定违规时不会自动取消。
+    """
+    try:
+        from database import ShareLinkModel
+        # 幂等：同名作品目录重跑整理时复用已有记录，不插重复行
+        existing = ShareLinkModel.find_by_file(
+            work_folder, None, notes_prefix="整理分享自动生成")
+        if existing:
+            lid = int(existing["id"])
+        else:
+            lid = ShareLinkModel.create(
+                original_link=share_link,
+                share_code=share_code,
+                file_name=work_folder,
+                file_size=0,
+                file_type="folder",
+                notes=f"整理分享自动生成，{file_count} 个文件",
+            )
+        ShareLinkModel.update(
+            lid,
+            status="shared",
+            my_share_code=share_code,
+            my_share_link=share_link,
+            my_receive_code=receive_code,
+            audit_status="unknown",
+        )
+        return lid
+    except Exception:
+        logger.exception(f"登记分享失败 {share_code}")
+        return None
+
+
+def _list_work_files(client: P115Client, work_cid: str) -> List[Dict[str, Any]]:
+    """列出作品目录里的文件（整理后的最终状态）。"""
+    out: List[Dict[str, Any]] = []
+    for it in client.list_all_files(work_cid):
+        if _is_dir(it):
+            continue
+        out.append({
+            "name": it.get("n") or it.get("name") or "",
+            "fid": str(it.get("fid") or ""),
+            "size": it.get("s") or 0,
+            "sha": (it.get("sha") or "").upper(),
+        })
+    return out
+
+
+def _register_files_and_strm(share_code: str, share_link: str, receive_code: str,
+                             final_files: List[Dict[str, Any]],
+                             plan_files: Optional[List[Dict[str, Any]]] = None
+                             ) -> Dict[str, Any]:
+    """整理出的每个文件：建库记录 + 生成 STRM（并上传到 115 媒体库目录）。
+
+    :param final_files: 作品目录里的实际文件（整理后的最终名字/fid/sha）。
+    :param plan_files: 本次整理计划里的文件（带刮削信息 info）。
+        按文件名把 info 匹配到 final_files，匹配不上的（重跑整理时目录里已有
+        的老文件）退化为「按文件名解析」，保证也能生成 STRM、入媒体库。
+
+    记录里填 my_share_code（不填 saved_pickcode）：播放走 play_service 的
+    ②「分享直取」分支，源文件被删也能播，不撞 4200045。
+    STRM 生成复用 task_service._generate_strm（redirect 模式 + 入媒体库 + 上传 115）。
+    """
+    from task_service import task_service  # 延迟导入：task_service 顶层 import 了本模块
+    info_by_name: Dict[str, Dict[str, Any]] = {}
+    for fp in (plan_files or []):
+        info = fp.get("info") or {}
+        if info:
+            info_by_name[fp.get("to") or ""] = info
+    # 作品级信息（标题/年份/TMDB id 同一作品内一致）：给计划外的文件兜底，
+    # 否则 STRM 目录树里会出现「有无 tmdb 标记」两个作品目录。
+    group_info: Dict[str, Any] = {}
+    for fp in (plan_files or []):
+        gi = fp.get("info") or {}
+        if gi.get("title"):
+            group_info = gi
+            break
+    ok, fail, no_info, reused_rec = 0, 0, 0, 0
+    for ff in final_files:
+        name = ff.get("name") or ""
+        info = info_by_name.get(name) or {}
+        if not info:
+            # 重跑整理时目录里已存在的文件：按文件名解析出基础信息
+            base = regex_parse(name)
+            if base.get("title"):
+                info = {
+                    "title": group_info.get("title") or base.get("title"),
+                    "year": group_info.get("year") or base.get("year"),
+                    "category": group_info.get("category") or base.get("category") or "movie",
+                    "season": base.get("season"),
+                    "episode": base.get("episode"),
+                    "quality": _extract_quality(name),
+                    "tmdb_id": group_info.get("tmdb_id"),
+                }
+                no_info += 1
+        if not info:
+            fail += 1
+            continue
+        try:
+            # 幂等：重跑整理时同名同 sha 的记录已存在 → 复用其 link_id
+            # （STRM 里的 /play/{link_id}/ 必须对应最新分享，否则播放指向旧分享）
+            existing = ShareLinkModel.find_by_file(name, ff.get("sha") or None,
+                                                   notes_prefix="整理分享自动生成")
+            if existing:
+                lid = int(existing["id"])
+                ShareLinkModel.update(
+                    lid,
+                    status="shared",
+                    saved_file_id=ff.get("fid"),
+                    my_share_code=share_code,
+                    my_share_link=share_link,
+                    my_receive_code=receive_code,
+                    audit_status="unknown",
+                )
+                reused_rec += 1
+            else:
+                lid = ShareLinkModel.create(
+                    original_link=share_link,
+                    share_code=share_code,
+                    receive_code=receive_code,
+                    file_name=name,
+                    file_size=ff.get("size") or 0,
+                    file_type="file",
+                    file_fp=file_fingerprint(name, ff.get("size") or 0),
+                    file_sha=ff.get("sha") or None,
+                    notes="整理分享自动生成",
+                )
+                ShareLinkModel.update(
+                    lid,
+                    status="shared",
+                    saved_file_id=ff.get("fid"),
+                    my_share_code=share_code,
+                    my_share_link=share_link,
+                    my_receive_code=receive_code,
+                    audit_status="unknown",
+                )
+            # redirect 模式只需 link_id + 文件名，pickcode 可空
+            task_service._generate_strm(lid, "", name, info)
+            ok += 1
+        except Exception as e:
+            logger.exception(f"生成 STRM 失败 {name}: {e}")
+            fail += 1
+    return {"ok": ok, "fail": fail, "no_info": no_info, "reused": reused_rec}
 
 
 def resolve_cid(client: P115Client, cid_or_path: str) -> str:

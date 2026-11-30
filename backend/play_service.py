@@ -79,6 +79,20 @@ def resolve_play_url(client, link_id: int, file_name: Optional[str] = None) -> D
         except Exception as e:
             logger.info("pickcode 取链失败，改用分享直取: %s", e)
 
+    # ①-b 记录里有 saved_file_id（自己的网盘里文件还在）→ 按 fid 查 pickcode 取链。
+    #     整理分享被违规监控取消后仍能播：文件本身在自己的网盘里，没被删。
+    saved_file_id = link.get("saved_file_id")
+    if saved_file_id:
+        try:
+            info = client.get_file_info(str(saved_file_id))
+            pc = ((info.get("data") or [{}])[0] or {}).get("pick_code")
+            if pc:
+                play = client.get_video_stream_url(pc)
+                if play.get("url"):
+                    return {"url": play["url"], "via": "fid"}
+        except Exception as e:
+            logger.info("按 fid 取 pickcode 失败: %s", e)
+
     # ② 对分享内文件直取直链（不转存，绕过 errno 4200045）。
     #    源文件即使已从自己网盘删除，只要 my_share_code 对应的分享没被审核取消，
     #    share/downurl 就能返回带时效的直链（?t=过期时间戳），所以每次播放都动态取。

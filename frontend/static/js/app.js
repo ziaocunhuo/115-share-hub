@@ -7,16 +7,20 @@
         setTimeout(function () { if (b.parentNode) b.parentNode.removeChild(b); }, 400);
     };
 })();
-const { createApp, ref, reactive, onMounted, computed } = Vue;
+const { createApp, ref, reactive, onMounted, computed, watch, nextTick } = Vue;
 const { ElMessage, ElMessageBox } = ElementPlus;
 
 const FOLD_KEY = '115hub_fold';
-const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCfg: false, aiCfgSettings: false, tmdbCfg: false, aiRun: false, login: false };
+const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCfg: false, tmdbCfg: false, aiRun: false, login: false, linkList: true, libOrg: false, cleanup: false, transCfg: false };
 
 const app = createApp({
     setup() {
         // ---------- 基础 ----------
-        const activeTab = ref('dashboard');
+        const activeTab = ref('media');
+        const goTab = (name) => {
+            activeTab.value = name;
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
         const loading = ref(false);
         // 内嵌视频播放器：避免顶层跳转触发 115 CDN 的 Content-Disposition: attachment 强制下载
         const playerVisible = ref(false);
@@ -33,6 +37,20 @@ const app = createApp({
         };
         const isMobile = ref(window.innerWidth < 768);
         window.addEventListener('resize', () => { isMobile.value = window.innerWidth < 768; });
+
+        // 右侧配置侧边栏：桌面端常驻可收起，移动端退化为 drawer
+        const SB_KEY = '115hub_sidebar_collapsed';
+        const sidebarCollapsed = ref(localStorage.getItem(SB_KEY) === '1');
+        const drawerVisible = ref(false);
+        const syncSidebarClass = () => {
+            document.body.classList.toggle('sidebar-collapsed', sidebarCollapsed.value);
+        };
+        const toggleSidebar = () => {
+            sidebarCollapsed.value = !sidebarCollapsed.value;
+            localStorage.setItem(SB_KEY, sidebarCollapsed.value ? '1' : '0');
+            syncSidebarClass();
+        };
+        const openDrawer = () => { drawerVisible.value = true; };
 
         // ---------- 主题（白/夜切换，localStorage 持久化） ----------
         const themeDark = ref(document.documentElement.getAttribute('data-theme') === 'dark');
@@ -119,6 +137,7 @@ const app = createApp({
         const mediaKeyword = ref('');
         const mediaCounts = reactive({ movie: 0, tv: 0 });
         const mediaTotal = ref(0);
+        const statsCollapsed = ref(window.innerWidth < 768);  // 移动端统计卡默认收起，给海报墙让位
         const mediaDialogVisible = ref(false);
         const selectedMedia = ref(null);
 
@@ -155,8 +174,55 @@ const app = createApp({
         // ---------- 模块 B：媒体库整理分享 ----------
         const libSources = ref('');
         const libLibraryCid = ref('');
-        const libDryRun = ref(true);
+        const libDryRun = ref(false);
+        const libDeleteAfter = ref(false);
+        const libDirTemplate = ref('{title} ({year}) {tmdb-id}');
+        const libEpisodeTemplate = ref('{title} S{sxx}E{exx}【{quality}】');
+        const libMovieTemplate = ref('{title} ({year})【{quality}】');
         const libResult = ref(null);
+        const libCfgDirty = ref(false);
+
+        const loadLibraryCfg = async () => {
+            try {
+                const r = await (await fetch('/api/library/config')).json();
+                if (r.success) {
+                    const d = r.data || {};
+                    libSources.value = d.sources || '';
+                    libLibraryCid.value = d.library_cid || '';
+                    libDryRun.value = d.dry_run !== undefined ? !!d.dry_run : false;
+                    libDeleteAfter.value = !!d.delete_after;
+                    libDirTemplate.value = d.dir_template || '{title} ({year}) {tmdb-id}';
+                    libEpisodeTemplate.value = d.episode_template || '{title} S{sxx}E{exx}【{quality}】';
+                    libMovieTemplate.value = d.movie_template || '{title} ({year})【{quality}】';
+                }
+            } catch (e) { /* ignore */ }
+        };
+        // 静默落库（执行前自动保存用，不弹 toast）
+        const saveLibraryCfgSilent = async () => {
+            const r = await (await fetch('/api/library/config', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    sources: libSources.value || '',
+                    library_cid: libLibraryCid.value.trim(),
+                    dry_run: libDryRun.value,
+                    delete_after: libDeleteAfter.value,
+                    dir_template: libDirTemplate.value || '',
+                    episode_template: libEpisodeTemplate.value || '',
+                    movie_template: libMovieTemplate.value || '',
+                })
+            })).json();
+            if (r.success) { libCfgDirty.value = false; return true; }
+            return false;
+        };
+        const saveLibraryCfg = async () => {
+            try {
+                loading.value = true;
+                const ok = await saveLibraryCfgSilent();
+                if (ok) ElMessage.success('整理分享配置已保存');
+                else ElMessage.error('保存失败');
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+            finally { loading.value = false; }
+        };
 
         // ---------- 模块 C：违规分享清理 ----------
         const cleanupDryRun = ref(true);
@@ -164,9 +230,22 @@ const app = createApp({
         const cleanupResult = ref(null);
         const myShares = ref([]);
 
-        const stateText = (st) => ({1:'正常',6:'违规',7:'已过期'}[st] || ('状态'+st));
-        const stateTagType = (st) => ({1:'success',6:'danger',7:'info'}[st] || '');
-        const fmtTime = (ts) => ts ? new Date(ts*1000).toLocaleString('zh-CN') : '';
+        // share_state 后端有两种来源：webapi 返回数字、proapi 返回字符串，统一按字符串比
+        const stateText = (st) => ({'1':'正常','6':'违规','7':'已过期'}[String(st)] || ('状态'+st));
+        const stateTagType = (st) => ({'1':'success','6':'danger','7':'info'}[String(st)] || '');
+
+        // 违规判定：share_state=6（分享被封禁）或 have_vio_file=1（内含违规文件，APP 标红「违规」）。
+        // 注意 have_vio_file=1 时 share_state 仍是 1，只看 share_state 会显示成绿色「正常」。
+        const shareTagType = (row) => {
+            if (String(row?.share_state) === '6') return 'danger';
+            if (Number(row?.have_vio_file) === 1) return 'danger';
+            return {'1':'success','7':'info'}[String(row?.share_state)] || '';
+        };
+        const shareTagText = (row) => {
+            if (String(row?.share_state) === '6') return '违规';
+            if (Number(row?.have_vio_file) === 1) return '违规';
+            return row?.share_state_text || stateText(row?.share_state);
+        };
 
         const pollTaskResult = (taskId, onDone) => {
             const iv = setInterval(async () => {
@@ -190,11 +269,31 @@ const app = createApp({
             const sources = (libSources.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
             if (!sources.length) { ElMessage.warning('请至少填一个源目录'); return; }
             if (!libLibraryCid.value.trim()) { ElMessage.warning('请填视频根目录 cid'); return; }
+            if (!libDryRun.value) {
+                // 正式执行会真的移动/重命名/生成分享/删源，必须二次确认
+                const delLine = libDeleteAfter.value
+                    ? '4. 分享成功后<strong>删除</strong>该作品文件夹（源文件随之删除，分享链接仍可播放）<br>'
+                    : '4. 源文件保留不动（不会删除）<br>';
+                try {
+                    await ElMessageBox.confirm(
+                        '正式执行会在 115 上真实改动文件：<br>' +
+                        '1. 在视频根目录建立作品文件夹<br>' +
+                        '2. 把源目录里的视频移动并重命名为标准名<br>' +
+                        '3. 为每个作品生成永久分享链接<br>' +
+                        delLine + '<br>' +
+                        '确定要正式执行吗？',
+                        '确认正式整理',
+                        { confirmButtonText: '确定执行', cancelButtonText: '取消', type: 'warning', dangerouslyUseHTMLString: true }
+                    );
+                } catch (e) { return; }
+            }
             loading.value = true; libResult.value = null;
             try {
+                // 执行前自动落库当前配置（免得没点💾导致开关没生效）
+                await saveLibraryCfgSilent().catch(() => false);
                 const r = await (await fetch('/api/library/organize', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ sources, library_cid: libLibraryCid.value.trim(), dry_run: libDryRun.value })
+                    body: JSON.stringify({ sources, library_cid: libLibraryCid.value.trim(), dry_run: libDryRun.value, delete_after: libDeleteAfter.value })
                 })).json();
                 if (r.success) {
                     ElMessage.success(r.data.message);
@@ -225,6 +324,57 @@ const app = createApp({
                 const r = await (await fetch('/api/shares/my?offset=0&limit=100')).json();
                 if (r.success) myShares.value = (r.data && r.data.list) || [];
             } catch (e) { console.error('加载我的分享失败', e); }
+        };
+
+        // ---------- 违规分享自动监控 ----------
+        const vioMonitorEnabled = ref(true);
+        const vioMonitorInterval = ref(300);
+        const vioMonitorStatus = ref(null);
+
+        const loadVioMonitor = async () => {
+            try {
+                const r = await (await fetch('/api/cleanup/monitor')).json();
+                if (r.success && r.data) {
+                    vioMonitorEnabled.value = !!r.data.enabled;
+                    vioMonitorInterval.value = r.data.interval || 300;
+                    vioMonitorStatus.value = r.data;
+                }
+            } catch (e) { console.error('加载违规监控状态失败', e); }
+        };
+
+        const saveVioMonitor = async () => {
+            try {
+                const r = await (await fetch('/api/cleanup/monitor', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        enabled: vioMonitorEnabled.value,
+                        interval: vioMonitorInterval.value
+                    })
+                })).json();
+                if (r.success) {
+                    vioMonitorStatus.value = r.data;
+                    ElMessage.success('违规监控设置已保存');
+                } else { ElMessage.error(r.detail || r.message || '保存失败'); }
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+        };
+
+        const scanViolationsNow = async () => {
+            loading.value = true;
+            try {
+                const r = await (await fetch('/api/cleanup/monitor', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ scan_now: true })
+                })).json();
+                if (r.success && r.data) {
+                    vioMonitorStatus.value = r.data;
+                    const v = r.data.violations || 0;
+                    const c = (r.data.canceled || []).length;
+                    if (v) ElMessage.warning(`发现 ${v} 条违规分享，已自动取消 ${c} 条`);
+                    else ElMessage.success('没有违规分享');
+                    loadMyShares();
+                } else { ElMessage.error(r.detail || r.message || '扫描失败'); }
+            } catch (e) { ElMessage.error('扫描失败: ' + e.message); }
+            finally { loading.value = false; }
         };
 
         // ================= 方法 =================
@@ -504,13 +654,20 @@ const app = createApp({
             try {
                 const r = await (await fetch('/api/strm/mode')).json();
                 if (r.success) {
-                    strmMode.value = r.data.mode;
-                    strmModeEdit.value = r.data.mode;
-                    externalBaseUrl.value = r.data.external_base_url || '';
-                    strmUpload115.value = !!r.data.strm_upload_enabled;
-                    strmUploadCidText.value = r.data.strm_upload_cid || '';
-                    keepSource.value = r.data.cleanup_after_share !== undefined
-                        ? !r.data.cleanup_after_share : true;
+                    const d = r.data;
+                    strmMode.value = d.mode;
+                    strmModeEdit.value = d.mode;
+                    externalBaseUrl.value = d.external_base_url || '';
+                    strmUpload115.value = !!d.strm_upload_enabled;
+                    strmUploadCidText.value = d.strm_upload_cid || '';
+                    keepSource.value = d.cleanup_after_share !== undefined
+                        ? !d.cleanup_after_share : true;
+                    // 转存 / 整理配置（持久化回填）
+                    if (d.target_cid) selectedTargetCid.value = [d.target_cid];
+                    if (d.library_cid) selectedLibraryCid.value = [d.library_cid];
+                    if (d.strm_upload_cid) selectedStrmUploadCid.value = [d.strm_upload_cid];
+                    if (d.auto_organize !== undefined) autoOrganize.value = !!d.auto_organize;
+                    if (d.share_as_folder !== undefined) shareAsFolder.value = !!d.share_as_folder;
                 }
             } catch (e) { /* ignore */ }
         };
@@ -541,6 +698,32 @@ const app = createApp({
                 }
             } catch (e) { ElMessage.error('重生成失败: ' + e.message); }
             finally { loading.value = false; }
+        };
+
+        const strmSyncMsg = ref('');
+
+        const syncStrmTo115 = async () => {
+            try {
+                loading.value = true;
+                strmSyncMsg.value = '正在巡检本地 STRM 与 115 媒体库…';
+                const r = await (await fetch('/api/strm/sync', { method: 'POST' })).json();
+                if (r.success) {
+                    const d = r.data || {};
+                    const errs = (d.errors || []).join('；');
+                    strmSyncMsg.value = errs
+                        ? `巡检未执行：${errs}`
+                        : `检查 ${d.checked}，补传 ${d.uploaded}，改名 ${d.renamed}，已存在 ${d.skipped}，失败 ${d.failed}`;
+                    if (errs) ElMessage.warning(strmSyncMsg.value);
+                    else if (d.uploaded || d.renamed) ElMessage.success(strmSyncMsg.value);
+                    else ElMessage.info(strmSyncMsg.value);
+                } else {
+                    strmSyncMsg.value = '';
+                    ElMessage.error('巡检失败');
+                }
+            } catch (e) {
+                strmSyncMsg.value = '';
+                ElMessage.error('巡检失败: ' + e.message);
+            } finally { loading.value = false; }
         };
 
         const viewStrmContent = async (filename) => {
@@ -593,6 +776,56 @@ const app = createApp({
                 }
             } catch (e) { console.error(e); }
             finally { loading.value = false; }
+        };
+
+        // 媒体聚合：tv 按 tmdb_id（缺省剧名）聚成一组（分集）；movie 按 tmdb_id（缺省剧名+年份）聚成一组（多源去重）
+        // 每组一张代表海报，点开详情可切换集/源
+        const pickBest = (a, b) => {
+            const score = (x) => (x.poster_url ? 4 : 0) + (x.tmdb_id ? 2 : 0) + (x.identify_source === 'tmdb' ? 1 : 0) + (x.id || 0) * 0.0001;
+            return score(b) > score(a) ? b : a;
+        };
+        const groupedMedia = computed(() => {
+            const groups = [];
+            const map = new Map();
+            for (const m of mediaItems.value || []) {
+                const isTv = m.category === 'tv';
+                const gkey = (isTv ? 'tv-' : 'mv-') + (m.tmdb_id || ('name:' + (m.name || '') + (m.year ? '|' + m.year : '')));
+                let g = map.get(gkey);
+                if (!g) {
+                    g = { key: gkey, isTv, representative: m, episodes: [] };
+                    map.set(gkey, g);
+                    groups.push(g);
+                }
+                g.episodes.push(m);
+                g.representative = pickBest(g.representative, m);
+            }
+            for (const g of groups) {
+                if (g.isTv) {
+                    g.episodes.sort((a, b) => (a.season || 1) - (b.season || 1) || (a.episode || 0) - (b.episode || 0));
+                    if (!g.representative.poster_url) {
+                        const w = g.episodes.find(e => e.poster_url);
+                        if (w) g.representative = w;
+                    }
+                } else {
+                    // 电影多源按 id 倒序（最新在前）
+                    g.episodes.sort((a, b) => (b.id || 0) - (a.id || 0));
+                }
+            }
+            return groups;
+        });
+
+        const showMediaGroup = (g) => {
+            const m = g.representative;
+            if (g.episodes && g.episodes.length > 1) {
+                selectedMedia.value = Object.assign({}, m, {
+                    __episodes: g.episodes,
+                    __episodeCount: g.episodes.length,
+                    __isTv: g.isTv,
+                });
+            } else {
+                selectedMedia.value = m;
+            }
+            mediaDialogVisible.value = true;
         };
 
         const scanMedia = async () => {
@@ -669,7 +902,8 @@ const app = createApp({
                 loading.value = true;
                 if (tmdbCfg.api_key || tmdbCfg.proxy) await saveTmdbCfg();
                 const r = await (await fetch('/api/tmdb/test', { method: 'POST' })).json();
-                r.success ? ElMessage.success(r.data.message) : ElMessage.error(r.data.message);
+                const msg = (r.data && r.data.message) || r.message || '完成';
+                r.success ? ElMessage.success(msg) : ElMessage.error(msg);
             } catch (e) { ElMessage.error('测试失败: ' + e.message); }
             finally { loading.value = false; }
         };
@@ -826,15 +1060,20 @@ const app = createApp({
             } catch (e) { /* ignore */ }
         };
 
-        const saveAiCfg = async () => {
+        const saveAiCfg = async (silent = false) => {
             try {
                 loading.value = true;
                 const r = await (await fetch('/api/ai/config', {
                     method: 'POST', headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ api_url: aiCfg.api_url, api_key: aiCfg.api_key || undefined, model: aiCfg.model })
                 })).json();
-                if (r.success) { ElMessage.success('AI 配置已保存'); aiCfg.api_key = ''; loadAiCfg(); }
-            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+                if (r.success) {
+                    if (!silent) ElMessage.success('AI 配置已保存');
+                    aiCfg.api_key = ''; loadAiCfg();
+                } else if (!silent) {
+                    ElMessage.error(r.detail || '保存失败');
+                }
+            } catch (e) { if (!silent) ElMessage.error('保存失败: ' + e.message); }
             finally { loading.value = false; }
         };
 
@@ -842,7 +1081,7 @@ const app = createApp({
             if (!aiCfg.api_url && !aiCfg.api_key) { ElMessage.warning('请先填写并保存 API URL / Key'); return; }
             try {
                 loading.value = true;
-                if (aiCfg.api_key) await saveAiCfg();
+                if (aiCfg.api_key) await saveAiCfg(true);
                 const r = await (await fetch('/api/ai/models')).json();
                 if (r.success) { aiModels.value = r.data; ElMessage.success(`拉取到 ${r.data.length} 个模型`); }
                 else ElMessage.error(r.detail || '拉取失败');
@@ -853,9 +1092,10 @@ const app = createApp({
         const testAi = async () => {
             try {
                 loading.value = true;
-                if (aiCfg.api_key || aiCfg.api_url || aiCfg.model) await saveAiCfg();
+                if (aiCfg.api_key || aiCfg.api_url || aiCfg.model) await saveAiCfg(true);
                 const r = await (await fetch('/api/ai/test', { method: 'POST' })).json();
-                r.success ? ElMessage.success(r.data.message) : ElMessage.error(r.data.message);
+                const msg = (r.data && r.data.message) || r.message || '完成';
+                r.success ? ElMessage.success(msg) : ElMessage.error(msg);
             } catch (e) { ElMessage.error('测试失败: ' + e.message); }
             finally { loading.value = false; }
         };
@@ -893,9 +1133,31 @@ const app = createApp({
         };
 
         const openAiTab = () => {
-            activeTab.value = 'ai';
+            // AI 改名已搬进设置侧栏：桌面展开侧栏，移动端打开抽屉，再展开 AI 卡
+            if (isMobile.value) {
+                drawerVisible.value = true;
+            } else if (sidebarCollapsed.value) {
+                sidebarCollapsed.value = false;
+                syncSidebarClass();
+            }
             fold.aiRun = true;
             loadAiCandidates();
+        };
+
+        // 快捷处理卡里的「转存/整理设置」按钮：定位到侧栏的转存与整理卡
+        const openTransCfg = () => {
+            if (isMobile.value) {
+                drawerVisible.value = true;
+            } else if (sidebarCollapsed.value) {
+                sidebarCollapsed.value = false;
+                syncSidebarClass();
+            }
+            fold.transCfg = true;
+            nextTick(() => {
+                const card = [...document.querySelectorAll('.card')].find(c =>
+                    c.querySelector('h3')?.textContent.includes('转存与整理') && c.offsetParent !== null);
+                if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            });
         };
 
         // ---------- 工具 ----------
@@ -953,6 +1215,135 @@ const app = createApp({
             } catch (error) { console.error('加载目录树失败:', error); }
         };
 
+        // ---------- 通用目录浏览选择器（懒加载 el-tree，选完回填 + 持久化） ----------
+        const dirPicker = reactive({
+            visible: false,
+            loading: false,
+            title: '选择目录',
+            target: '',          // 选中后写回哪个字段
+            targetCid: null,     // 当前已选 cid（回显）
+            treeData: [],
+            props: { label: 'label', children: 'children', isLeaf: 'leaf', value: 'cid' },
+            currentNode: null,
+        });
+        // cid → 名称映射，用于回显选中目录的可读名（持久化到 localStorage）
+        const CID_NAME_KEY = '115hub_cid_names';
+        const cidNames = ref({});
+        try { cidNames.value = JSON.parse(localStorage.getItem(CID_NAME_KEY) || '{}'); } catch (e) { cidNames.value = {}; }
+        const rememberCidName = (cid, name) => {
+            if (!cid) return;
+            cidNames.value[cid] = name;
+            try { localStorage.setItem(CID_NAME_KEY, JSON.stringify(cidNames.value)); } catch (e) { /* ignore */ }
+        };
+        const cidLabel = (cid) => cid ? (cidNames.value[cid] || cid) : '';
+
+        const loadDirChildren = async (cid) => {
+            try {
+                const r = await (await fetch('/api/directories?cid=' + encodeURIComponent(cid || '0'))).json();
+                if (!r.success) return [];
+                return (r.data || []).map(d => ({
+                    cid: String(d.cid), label: d.n || d.name || '(未命名)',
+                    leaf: false,  // 115 目录下都可能还有子目录，统一懒加载
+                }));
+            } catch (e) { return []; }
+        };
+        const dirTreeLoad = async (node, resolve) => {
+            const cid = (node && node.data) ? node.data.cid : '0';
+            const children = await loadDirChildren(cid);
+            resolve(children);
+        };
+        const openDirPicker = (target, currentCid, title) => {
+            if (!authStatus.logged_in) { ElMessage.warning('请先登录 115 账号'); return; }
+            dirPicker.target = target;
+            dirPicker.targetCid = currentCid || null;
+            dirPicker.title = title || '选择目录';
+            dirPicker.currentNode = null;
+            dirPicker.visible = true;
+        };
+        const onDirNodeClick = (data) => { dirPicker.currentNode = data; };
+        const confirmDirPicker = async () => {
+            const n = dirPicker.currentNode;
+            if (!n) { ElMessage.warning('请选择一个目录'); return; }
+            rememberCidName(n.cid, n.label);
+            if (['targetCid','libraryCid','strmUploadCid'].includes(dirPicker.target)) suppressDirty = 1;
+            applyPickedDir(dirPicker.target, n.cid, n.label);
+            dirPicker.visible = false;
+        };
+
+        // 选中目录后写回对应字段（target: targetCid / libraryCid / strmUploadCid / libLibraryCid / libSource）
+        const applyPickedDir = (target, cid, name) => {
+            if (target === 'targetCid') { selectedTargetCid.value = cid ? [cid] : null; persistTransCfg('target_cid', cid || ''); }
+            else if (target === 'libraryCid') { selectedLibraryCid.value = cid ? [cid] : null; persistTransCfg('library_cid', cid || ''); }
+            else if (target === 'strmUploadCid') { selectedStrmUploadCid.value = cid ? [cid] : null; persistTransCfg('strm_upload_cid', cid || ''); }
+            else if (target === 'libLibraryCid') { libLibraryCid.value = cid; libCfgDirty.value = true; }
+            else if (target === 'libSource') {
+                const lines = (libSources.value || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+                if (!lines.includes(cid)) { libSources.value = [...lines, cid].join('\n'); libCfgDirty.value = true; }
+            }
+        };
+
+        // 清空转存目录 A（立即落库，不等保存按钮）
+        const clearTargetCid = async () => {
+            suppressDirty = 1;  // 立即存，不标脏
+            selectedTargetCid.value = null;
+            try {
+                await fetch('/api/strm/mode', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ target_cid: '' })
+                });
+                ElMessage.success('已清空转存目录，恢复根目录');
+            } catch (e) { /* ignore */ }
+        };
+
+        // 持久化转存/整理配置到后端 settings（去抖）
+        let persistTimer = null;
+        const persistTransCfg = (key, val) => {
+            clearTimeout(persistTimer);
+            persistTimer = setTimeout(async () => {
+                try { await fetch('/api/strm/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ [key]: val }) }); }
+                catch (e) { /* ignore */ }
+            }, 300);
+        };
+        // 配置改动标脏，点💾保存按钮时一次性提交（开关改动不再自动存，避免刷新丢失无感知）
+        const transCfgDirty = ref(false);
+        const cfgLoaded = ref(false);
+        let suppressDirty = 0; // 选目录时即时存，watch 不标脏
+        watch([autoOrganize, shareAsFolder, keepSource, strmUpload115, selectedTargetCid, selectedLibraryCid, selectedStrmUploadCid], () => {
+            if (!cfgLoaded.value) return;
+            if (suppressDirty > 0) { suppressDirty--; return; }
+            transCfgDirty.value = true;
+        });
+        // 整理分享配置：改动即自动落库（debounce 800ms），同时标脏供 UI 提示
+        let libCfgSaveTimer = null;
+        watch([libSources, libLibraryCid, libDryRun, libDeleteAfter, libDirTemplate, libEpisodeTemplate, libMovieTemplate], () => {
+            if (!cfgLoaded.value) return;
+            libCfgDirty.value = true;
+            clearTimeout(libCfgSaveTimer);
+            libCfgSaveTimer = setTimeout(async () => {
+                const ok = await saveLibraryCfgSilent();
+                if (ok) libCfgDirty.value = false;
+            }, 800);
+        });
+        const cidOf = (v) => (Array.isArray(v) && v.length) ? v[v.length - 1] : '';
+        const saveTransCfg = async () => {
+            try {
+                loading.value = true;
+                const body = {
+                    target_cid: cidOf(selectedTargetCid.value),
+                    library_cid: cidOf(selectedLibraryCid.value),
+                    auto_organize: autoOrganize.value ? '1' : '0',
+                    share_as_folder: shareAsFolder.value ? '1' : '0',
+                    cleanup_after_share: keepSource.value ? '0' : '1',
+                    strm_upload_enabled: strmUpload115.value,
+                };
+                if (strmUpload115.value) body.strm_upload_cid = cidOf(selectedStrmUploadCid.value);
+                const r = await (await fetch('/api/strm/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })).json();
+                if (r.success) { transCfgDirty.value = false; ElMessage.success('转存/整理配置已保存'); }
+                else ElMessage.error('保存失败');
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+            finally { loading.value = false; }
+        };
+
         // ---------- 生命周期 ----------
         onMounted(async () => {
             await checkAuthStatus();
@@ -966,21 +1357,30 @@ const app = createApp({
             await loadDavConns();
             await loadAiCfg();
             await loadTmdbCfg();
+            await loadLibraryCfg();
             if (authStatus.logged_in) await loadDirectoryTree();
             if (authStatus.logged_in) loadMyShares();
+            await loadVioMonitor();
+            cfgLoaded.value = true;   // 配置回填完成，放开 watch 自动持久化
+            syncSidebarClass();
             setInterval(loadStats, 10000);
         });
 
         return {
-            activeTab, loading, isMobile, fold, toggleFold, themeDark, toggleTheme,
-            authStatus, userName, stats,
-            qrcodeImage, qrcodeToken, qrcodeStatus, qrcodeMessage, qrcodeStatusText, qrcodeStatusType,
+            activeTab, goTab, loading, isMobile, fold, toggleFold, themeDark, toggleTheme,
+            sidebarCollapsed, drawerVisible, toggleSidebar, openDrawer,
+            authStatus, userName, stats, statsCollapsed,
+            qrcodeImage, qrcodeStatus, qrcodeMessage, qrcodeStatusText, qrcodeStatusType,
             cookieInput,
-            extractedLinks, pasteText, selectedTargetCid, directoryTree, autoOrganize, selectedLibraryCid, recentLinks,
+            pasteText, selectedTargetCid, directoryTree, autoOrganize, selectedLibraryCid, recentLinks,
             shareAsFolder, keepSource, strmUpload115, selectedStrmUploadCid,
+            // 通用目录浏览选择器
+            dirPicker, cidLabel, openDirPicker, onDirNodeClick, confirmDirPicker, dirTreeLoad,
+            transCfgDirty, saveTransCfg,
             links, totalLinks, currentPage, pageSize, filterStatus, linkSelection, mobileChecked,
             strmFiles, strmMode, strmModeEdit, externalBaseUrl, strmUploadCidText,
             mediaItems, mediaCategory, mediaKeyword, mediaCounts, mediaTotal,
+            groupedMedia,
             mediaDialogVisible, selectedMedia,
             davServer, davConns, davForm, davBrowseVisible, browseConn, browsePath, browseItems, browseLoading,
             aiCfg, aiModels, aiCandidates, aiSelection, aiResults, aiStatusFilter,
@@ -991,18 +1391,23 @@ const app = createApp({
             processPasteText, loadLinks, viewLinkDetail, deleteLink, exportLinks,
             isLinkChecked, toggleMobileSelect, toggleMobileSelectAll, allMobileChecked, someMobileChecked, batchDeleteLinks,
             loadStrmFiles, saveStrmMode, batchRegenerate, viewStrmContent, downloadStrm,
+            strmSyncMsg, syncStrmTo115,
             playLink, playLinkByName, openPlayer, closePlayer,
             playerVisible, playerUrl, playerTitle,
-            loadMedia, scanMedia, showMediaDetail, playMedia, removeMedia, aiRenameOne,
+            loadMedia, scanMedia, showMediaDetail, showMediaGroup, playMedia, removeMedia, aiRenameOne,
             scrapeMediaOne, scrapeAllMedia, loadTmdbCfg, saveTmdbCfg, testTmdb,
             saveDavServer, saveDavEnabled, addDavConn, removeDavConn, testDavConn, browseDavConn, browseDavPath, parentPath, joinDavPath, downloadDavFile,
-            saveAiCfg, loadAiModels, testAi, loadAiCandidates, runAiRename, openAiTab,
+            saveAiCfg, loadAiModels, testAi, loadAiCandidates, runAiRename, openAiTab, openTransCfg,
             getStatusType, getStatusText, getAuditType, getAuditText,
             formatFileSize, shortLink, copyShareLink, copyText,
             // 模块 B / C
-            libSources, libLibraryCid, libDryRun, libResult, runLibrary,
+            libSources, libLibraryCid, libDryRun, libDeleteAfter, libResult, libCfgDirty, runLibrary,
+            libDirTemplate, libEpisodeTemplate, libMovieTemplate,
+            loadLibraryCfg, saveLibraryCfg, clearTargetCid,
             cleanupDryRun, cleanupExpiredToo, cleanupResult, myShares, runCleanup, loadMyShares,
-            stateText, stateTagType, fmtTime,
+            vioMonitorEnabled, vioMonitorInterval, vioMonitorStatus,
+            loadVioMonitor, saveVioMonitor, scanViolationsNow,
+            stateText, stateTagType, shareTagType, shareTagText,
         };
     }
 });

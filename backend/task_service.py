@@ -9,6 +9,7 @@ import string
 import random
 import socket
 import logging
+import threading
 from collections import defaultdict
 from typing import Optional, Dict, Any, List
 from datetime import datetime
@@ -18,11 +19,52 @@ from urllib.parse import quote
 from config import STRM_DIR, AUDIT_CHECK_INTERVAL, CLEANUP_AFTER_SHARE, SHARE_PASSWORD, APP_PORT
 from database import ShareLinkModel, TaskModel, SettingsModel, MediaModel, file_fingerprint
 from p115_client import P115Client
+import p115_client
 from ai_service import regex_parse
 import library_service
 
 # 防风控：每条链接处理（转存+分享）之间的间隔（秒），「一点点生成分享」
 SHARE_LINK_INTERVAL = float(os.getenv("SHARE_LINK_INTERVAL", "3"))
+
+# STRM 上传到 115 的重试：115 的 initupload.php 连发时返回 401（限流），
+# 间隔几秒重试即可恢复。重试次数与退避基数都可 env 覆盖。
+STRM_UPLOAD_RETRIES = int(os.getenv("STRM_UPLOAD_RETRIES", "4"))
+STRM_UPLOAD_RETRY_DELAY = float(os.getenv("STRM_UPLOAD_RETRY_DELAY", "3"))
+
+# STRM 自动巡检周期（秒）：比对本地 STRM 与 115 媒体库，缺失的自动补传。
+STRM_SYNC_INTERVAL = int(os.getenv("STRM_SYNC_INTERVAL", "600"))
+# 启动后延迟多少秒再跑第一轮（避开启动期的其它 115 请求）
+STRM_SYNC_START_DELAY = int(os.getenv("STRM_SYNC_START_DELAY", "60"))
+
+# 建目录互斥锁：并发整理时同名目录只建一份
+_ensure_dir_lock = threading.Lock()
+
+# STRM 巡检互斥锁：后台定时巡检与手动触发不能同时跑（115 上传有频率限制）
+_strm_sync_lock = threading.Lock()
+
+
+def _upload_ok(resp: Any) -> bool:
+    """判断 115 上传响应是否成功。
+
+    p115client 有两种成功形态：
+      真上传：{"state": true, "data": {"file_id":..., "pick_code":...}}
+      秒传  ：{"state": true, "reuse": true, "pickcode":..., "data": {...}}
+    两者都有 state=True，用它判定即可。
+    """
+    return isinstance(resp, dict) and bool(resp.get("state"))
+
+
+def _find_dir(client, parent_cid: str, name: str) -> Optional[str]:
+    """在 parent_cid 下找名为 name 的子目录，返回 cid（没有则 None）。"""
+    try:
+        for it in client.list_all_files(parent_cid):
+            if "cid" in it and "fid" not in it and \
+                    (it.get("n") or it.get("name")) == name:
+                return str(it.get("cid"))
+    except Exception:
+        logger.exception("查找已存在目录失败: %s", name)
+    return None
+
 
 # 配置日志（Windows 兼容：/tmp 不存在时落到 data 目录）
 def _log_path() -> str:
@@ -524,12 +566,16 @@ class TaskService:
             stem = Path(file_name).stem
             strm_file_name = f"{stem}.strm"
             strm_path = STRM_DIR / strm_file_name
-            mode = SettingsModel.get("strm_mode", "redirect")
+            mode = (SettingsModel.get("strm_mode") or "").strip() or "redirect"
 
             if mode == "redirect":
                 content = f"{self._external_base()}/play/{link_id}/{quote(file_name)}"
             else:
-                play = self.client.get_video_stream_url(pickcode)
+                client = self._client_or_none()
+                if not client:
+                    logger.warning("生成STRM跳过：115 未登录 link_id=%s", link_id)
+                    return
+                play = client.get_video_stream_url(pickcode)
                 if not play.get("url"):
                     return
                 content = play["url"]
@@ -544,11 +590,17 @@ class TaskService:
             logger.exception("生成STRM失败: link_id=%s", link_id)
 
     def _upload_strm_to_115(self, local_strm_path: str, file_name: str,
-                            media_info: Optional[Dict[str, Any]]):
+                            media_info: Optional[Dict[str, Any]],
+                            remote_name: Optional[str] = None):
         """把本地 STRM 同步上传到 115 自定义目录（按作品树组织）。
 
         settings.strm_upload_enabled=1 且 strm_upload_cid 有值时执行。
         失败仅记日志，不影响主流程（本地 STRM + WebDAV 仍可用）。
+
+        铁律：**先上传成功，再删同名旧文件**。115 上传接口在突发连发时会返回
+        401（initupload.php 限流），若先删后传，失败一次就永久丢一个 STRM。
+
+        :param remote_name: 115 上的目标文件名（含 .strm）。不给则由 file_name 推导。
         """
         try:
             if (SettingsModel.get("strm_upload_enabled") or "").strip() != "1":
@@ -556,27 +608,98 @@ class TaskService:
             root = (SettingsModel.get("strm_upload_cid") or "").strip()
             if not root:
                 return
+            client = self._client_or_none()
+            if not client:
+                logger.warning("STRM 上传：115 未登录，跳过 %s", file_name)
+                return
             if media_info and media_info.get("title"):
                 category = media_info.get("category") or "movie"
                 top = "电影" if category == "movie" else "剧集"
-                cur = self._ensure_dir(self.client, root, top)
-                cur = self._ensure_dir(self.client, cur,
+                cur = self._ensure_dir(client, root, top)
+                cur = self._ensure_dir(client, cur,
                                        library_service._work_folder_name(media_info)) if cur else None
                 if cur and category == "tv":
                     season = int(media_info.get("season") or 1)
-                    cur = self._ensure_dir(self.client, cur, f"Season {season:02d}")
+                    cur = self._ensure_dir(client, cur, f"Season {season:02d}")
                 target_cid = cur
             else:
-                target_cid = self._ensure_dir(self.client, root, "未分类")
+                target_cid = self._ensure_dir(client, root, "未分类")
             if not target_cid:
                 logger.warning("STRM 上传：目标目录创建失败，跳过")
                 return
-            resp = self.client.upload_file(local_strm_path, target_cid,
-                                            filename=Path(file_name).stem + ".strm")
-            if not (isinstance(resp, dict) and resp.get("state")):
-                logger.warning("STRM 上传 115 失败: %s", resp)
+            strm_name = remote_name or (Path(file_name).stem + ".strm")
+
+            # 上传前先记下同名旧文件 fid（重跑整理/重复入库时 115 会存成
+            # "名(1).strm"，媒体库里会出现两份）
+            old_fids = self._find_same_name_fids(client, target_cid, strm_name)
+
+            resp = self._upload_with_retry(client, local_strm_path, target_cid, strm_name)
+            if not resp:
+                logger.warning("STRM 上传 115 失败（已重试 %d 次）: %s",
+                               STRM_UPLOAD_RETRIES, strm_name)
+                return
+            # 上传成功后才清理同名旧文件
+            new_fid = str((resp.get("data") or {}).get("file_id") or "") \
+                if isinstance(resp, dict) else ""
+            try:
+                for fid in old_fids:
+                    # 关键：排除本次刚上传的新文件，否则新旧一起删
+                    # （这正是 115 上「Season 01」目录变空的根因）
+                    if new_fid and fid == new_fid:
+                        continue
+                    client.delete_files([fid])
+                    logger.info("STRM 上传：删除同名旧文件 %s", fid)
+            except Exception:
+                logger.exception("STRM 上传：清理同名旧文件失败")
         except Exception:
             logger.exception("STRM 上传 115 异常")
+
+    @staticmethod
+    def _find_same_name_fids(client: P115Client, target_cid: str,
+                             strm_name: str) -> List[str]:
+        """列目录找与 strm_name 同名的旧文件 fid（115 重名会自动加 " (1)" 后缀）。"""
+        fids: List[str] = []
+        try:
+            for it in client.list_all_files(target_cid):
+                if "cid" in it and "fid" not in it:
+                    continue
+                nm = it.get("n") or it.get("name") or ""
+                if nm == strm_name or nm.startswith(strm_name[:-5] + "("):
+                    fid = str(it.get("fid") or "")
+                    if fid:
+                        fids.append(fid)
+        except Exception:
+            logger.exception("列出目录找同名旧文件失败: %s", target_cid)
+        return fids
+
+    @staticmethod
+    def _upload_with_retry(client: P115Client, local_path: str, target_cid: str,
+                           filename: str) -> Optional[Dict[str, Any]]:
+        """上传单个文件到 115，失败按退避重试。
+
+        115 的 initupload.php 在连发时返回 401（限流），间隔几秒即可恢复。
+        返回成功响应（state=True），失败返回 None。
+        """
+        last = None
+        for attempt in range(STRM_UPLOAD_RETRIES):
+            try:
+                resp = client.upload_file(local_path, target_cid, filename=filename)
+                last = resp
+                if _upload_ok(resp):
+                    return resp
+                logger.warning("STRM 上传返回失败(第%d次): %s",
+                               attempt + 1, str(resp)[:200])
+            except Exception as e:
+                last = {"error": f"{type(e).__name__}: {e}"}
+                logger.warning("STRM 上传异常(第%d次) %s: %s",
+                               attempt + 1, filename, type(e).__name__)
+                if "401" in str(e):
+                    # 401 多为 user_key 被服务端临时拒绝，清缓存让下次重取
+                    p115_client.clear_user_key_cache()
+            if attempt < STRM_UPLOAD_RETRIES - 1:
+                time.sleep(STRM_UPLOAD_RETRY_DELAY * (attempt + 1))
+        logger.warning("STRM 上传最终失败 %s: %s", filename, str(last)[:300])
+        return None
 
     @staticmethod
     def _external_base() -> str:
@@ -596,22 +719,266 @@ class TaskService:
 
     @staticmethod
     def _ensure_dir(client, parent_cid: str, name: str) -> Optional[str]:
-        """在 parent_cid 下取或创建名为 name 的子目录，返回其 cid。失败返回 None。"""
+        """在 parent_cid 下取或创建名为 name 的子目录，返回其 cid。失败返回 None。
+
+        顺序：**先列出找同名 → 没有才创建 → 再列出找同名**。
+        直接 create 会让并发场景（多个 STRM 同时请求同一季目录）各建一份，
+        媒体库里出现两个同名「Season 01」目录。
+        """
         safe = library_service._safe_name(name)
-        r = client.create_directory(safe, parent_cid=parent_cid)
-        cid = (r or {}).get("cid") or (r or {}).get("file_id")
-        if not cid and isinstance((r or {}).get("data"), dict):
-            cid = r["data"].get("cid")
-        if cid:
-            return str(cid)
-        # 创建失败可能是同名目录已存在：列出父目录找同名目录
-        try:
-            for it in client.list_all_files(parent_cid):
-                if (it.get("n") or it.get("name")) == safe and "cid" in it and "fid" not in it:
-                    return str(it.get("cid"))
-        except Exception:
-            logger.exception(f"查找已存在目录失败: {name}")
+        with _ensure_dir_lock:
+            found = _find_dir(client, parent_cid, safe)
+            if found:
+                return found
+            try:
+                r = client.create_directory(safe, parent_cid=parent_cid)
+            except Exception:
+                logger.exception("创建目录失败: %s", name)
+                return None
+            cid = (r or {}).get("cid") or (r or {}).get("file_id")
+            if not cid and isinstance((r or {}).get("data"), dict):
+                cid = r["data"].get("cid")
+            if cid:
+                return str(cid)
+            # 创建失败可能是同名目录已存在：再列一次父目录找同名目录
+            found = _find_dir(client, parent_cid, safe)
+            if found:
+                return found
+        logger.warning("目录创建失败且未找到同名目录: %s", name)
         return None
+
+    def _client_or_none(self) -> Optional[P115Client]:
+        """拿一个可用的 115 客户端；守护进程里 self.client 可能是 None。
+
+        init_client() 只在启动事件里调过一次，若当时 cookies 为空则单例的
+        client 一直是 None，后续所有 STRM 上传都会 AttributeError。
+        """
+        if self.client is not None:
+            return self.client
+        try:
+            cookies = P115Client.load_cookies()
+            if cookies:
+                self.client = P115Client(cookies)
+                logger.info("115 客户端未初始化，已用本地 cookies 重建")
+                return self.client
+        except Exception:
+            logger.exception("重建 115 客户端失败")
+        return None
+
+    # ---------- STRM 自动巡检（本地 ↔ 115 媒体库） ----------
+
+    @staticmethod
+    def _remote_strm_paths(client: P115Client, root: str) -> Dict[str, str]:
+        """扫 115 媒体库目录树，返回 {相对路径: fid}（只收 .strm 文件）。
+
+        相对路径形如 `剧集/狂飙 (2023) {tmdb-210757}/Season 01/狂飙 S01E01.strm`，
+        与 sync_strm_to_115 算出的期望路径格式一致，可直接比对。
+        """
+        out: Dict[str, str] = {}
+
+        def walk(cid: str, prefix: str):
+            try:
+                items = client.list_all_files(cid)
+            except Exception:
+                logger.exception("巡检列目录失败: %s", cid)
+                return
+            for it in items:
+                name = it.get("n") or it.get("name") or ""
+                if not name:
+                    continue
+                rel = f"{prefix}/{name}" if prefix else name
+                if "cid" in it and "fid" not in it:
+                    walk(str(it.get("cid")), rel)
+                elif name.lower().endswith(".strm"):
+                    out[rel] = str(it.get("fid") or "")
+
+        walk(str(root), "")
+        return out
+
+    @staticmethod
+    def _row_media_info(row: Dict[str, Any], quality: str = "") -> Optional[Dict[str, Any]]:
+        """从 media_items 行还原渲染模板需要的 info。"""
+        name = (row.get("name") or "").strip()
+        if not name:
+            return None
+        category = row.get("category") or "movie"
+        return {
+            "title": name,
+            "year": row.get("year"),
+            "category": category,
+            "season": row.get("season"),
+            "episode": row.get("episode"),
+            "tmdb_id": row.get("tmdb_id"),
+            "quality": quality or "",
+        }
+
+    def _local_strm_for_row(self, row: Dict[str, Any]) -> Optional[Path]:
+        """定位该媒体行对应的本地 STRM 文件（strm_path 优先，其次按名字找）。"""
+        sp = (row.get("strm_path") or "").strip()
+        if sp:
+            p = Path(sp)
+            if p.exists():
+                return p
+        sn = (row.get("strm_name") or "").strip()
+        if sn:
+            p = STRM_DIR / sn
+            if p.exists():
+                return p
+        return None
+
+    def sync_strm_to_115(self) -> Dict[str, Any]:
+        """巡检：本地 STRM 与 115 媒体库比对，缺失的自动补传。
+
+        补传前按当前命名模板把本地文件重命名成规范名
+        （`狂飙 (Unknown) S01E01.strm` → `狂飙 S01E01.strm`、
+        `奥本海默 Oppenheimer (2023)【…】.strm` → `奥本海默 (2023)【…】.strm`），
+        并同步更新 share_links / media_items 里的路径。
+
+        返回统计字典，供接口/前端展示。
+        """
+        result = {"checked": 0, "uploaded": 0, "renamed": 0, "skipped": 0,
+                  "failed": 0, "errors": [], "details": []}
+        if not _strm_sync_lock.acquire(blocking=False):
+            result["errors"].append("已有巡检在进行中")
+            return result
+        try:
+            return self._sync_strm_to_115_locked(result)
+        finally:
+            _strm_sync_lock.release()
+
+    def _sync_strm_to_115_locked(self, result: Dict[str, Any]) -> Dict[str, Any]:
+        """sync_strm_to_115 的实际逻辑（已持有 _strm_sync_lock）。"""
+        if (SettingsModel.get("strm_upload_enabled") or "").strip() != "1":
+            result["errors"].append("未开启「同步 STRM 到 115」")
+            return result
+        root = (SettingsModel.get("strm_upload_cid") or "").strip()
+        if not root:
+            result["errors"].append("未配置 115 媒体库目录 cid")
+            return result
+        client = self._client_or_none()
+        if not client:
+            result["errors"].append("115 未登录")
+            return result
+
+        remote = self._remote_strm_paths(client, root)
+        logger.info("STRM 巡检：115 媒体库现有 %d 个 strm", len(remote))
+
+        rows = MediaModel.list_all(limit=20000)
+        handled: set = set()   # 已处理过的本地文件（同一文件可能有多条媒体行）
+        for row in rows:
+            local = self._local_strm_for_row(row)
+            if not local:
+                result["skipped"] += 1
+                continue
+            key = str(local)
+            if key in handled:
+                continue
+            handled.add(key)
+            result["checked"] += 1
+
+            # 画质标签从现有本地文件名里提取（模板要它）
+            quality = library_service._extract_quality(local.stem)
+            info = self._row_media_info(row, quality)
+            if not info:
+                result["skipped"] += 1
+                continue
+
+            # 期望的 115 侧路径与文件名
+            if info["category"] == "tv":
+                std_name = library_service._episode_file_name(info, local.suffix.lstrip(".") or "strm")
+            else:
+                std_name = library_service._movie_file_name(info, local.suffix.lstrip(".") or "strm")
+            top = "电影" if info["category"] == "movie" else "剧集"
+            rel_parts = [top, library_service._work_folder_name(info)]
+            if info["category"] == "tv":
+                rel_parts.append(f"Season {int(info.get('season') or 1):02d}")
+            rel_parts.append(std_name)
+            rel = "/".join(rel_parts)
+
+            # 本地重命名成规范名（内容不变：STRM 里写的是 /play/{link_id}/原文件名）
+            if local.name != std_name:
+                old_path = str(local)
+                target = local.parent / std_name
+                try:
+                    if target.exists() and target != local:
+                        target.unlink()
+                    local.rename(target)
+                    local = target
+                    result["renamed"] += 1
+                    self._sync_local_paths(row, old_path, str(local))
+                except Exception:
+                    logger.exception("STRM 重命名失败: %s", local.name)
+                    result["failed"] += 1
+                    continue
+
+            if rel in remote:
+                result["skipped"] += 1
+                continue
+
+            # 缺失 → 补传（先传成功，再删同名旧文件）
+            self._upload_strm_to_115(str(local), local.name, info, remote_name=std_name)
+            # 传完再确认一次：失败时 remote 不含该路径
+            remote = self._remote_strm_paths(client, root)
+            if rel in remote:
+                result["uploaded"] += 1
+                result["details"].append({"ok": True, "path": rel})
+                logger.info("STRM 巡检补传成功: %s", rel)
+            else:
+                result["failed"] += 1
+                result["details"].append({"ok": False, "path": rel})
+                logger.warning("STRM 巡检补传失败: %s", rel)
+
+        logger.info("STRM 巡检完成：检查 %d，上传 %d，重命名 %d，跳过 %d，失败 %d",
+                    result["checked"], result["uploaded"], result["renamed"],
+                    result["skipped"], result["failed"])
+        return result
+
+    @staticmethod
+    def _sync_local_paths(row: Dict[str, Any], old_path: str, new_path: str):
+        """重命名后把新路径写回 media_items 和 share_links。
+
+        :param old_path: 旧路径（用来兜底找 share_links 行：有的行 strm_path 为空）
+        """
+        try:
+            MediaModel.update(int(row["id"]), strm_path=new_path,
+                              strm_name=Path(new_path).name)
+        except Exception:
+            logger.exception("更新 media_items 路径失败: %s", new_path)
+        lid = row.get("source_link_id")
+        if not lid:
+            # 有些 share_links 行没记 source_link_id，用旧路径反查
+            try:
+                from database import get_db
+                with get_db() as conn:
+                    r = conn.execute("SELECT id FROM share_links WHERE strm_path=? "
+                                     "ORDER BY id DESC LIMIT 1", (old_path,)).fetchone()
+                lid = r[0] if r else None
+            except Exception:
+                logger.exception("按旧路径反查 share_links 失败: %s", old_path)
+        if lid:
+            try:
+                ShareLinkModel.update(int(lid), strm_path=new_path)
+            except Exception:
+                logger.exception("更新 share_links 路径失败: %s", new_path)
+
+    async def monitor_strm_sync(self):
+        """STRM 自动巡检：周期比对本地 STRM 与 115 媒体库，缺失的补传。
+
+        之前只有「生成 STRM 时顺手传一次」，漏传/被删/改名的就再也补不回来
+        （历史上 115 上「Season 01」目录变空就是这么丢的）。
+        """
+        await asyncio.sleep(STRM_SYNC_START_DELAY)
+        while self.running:
+            try:
+                if (SettingsModel.get("strm_upload_enabled") or "").strip() == "1":
+                    await asyncio.to_thread(self.sync_strm_to_115)
+            except Exception:
+                logger.exception("STRM 自动巡检异常")
+            # 分片 sleep，让 stop_monitoring 能更快生效
+            for _ in range(max(1, STRM_SYNC_INTERVAL // 5)):
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
 
     async def _organize_into_library(self, saved_file_id: str, original_name: str,
                                      info: Optional[Dict[str, Any]],
@@ -687,9 +1054,11 @@ class TaskService:
             else:
                 info = regex_parse(file_name)
                 source = "regex"
+            # 正则识别不出标题（文件名只有集号/纯年份）→ 用原始文件名兜底，避免入库空标题
+            name = (info.get("title") or "").strip() or file_name.rsplit(".", 1)[0].strip() or file_name
             strm_name = Path(strm_path).name
             MediaModel.upsert(
-                name=info["title"],
+                name=name,
                 category=info["category"],
                 year=info.get("year"),
                 season=info.get("season"),
@@ -699,6 +1068,10 @@ class TaskService:
                 strm_path=strm_path,
                 strm_name=strm_name,
                 identify_source=source,
+                poster_url=info.get("poster_url") or None,
+                overview=info.get("overview") or None,
+                rating=info.get("rating") or None,
+                tmdb_id=info.get("tmdb_id") or None,
             )
         except Exception:
             logger.exception("媒体库入库失败: link_id=%s", link_id)
@@ -810,10 +1183,42 @@ class TaskService:
         """启动监控"""
         self.running = True
         asyncio.create_task(self.monitor_audit_status())
-    
+        asyncio.create_task(self.monitor_violations())
+        asyncio.create_task(self.monitor_strm_sync())
+
     def stop_monitoring(self):
         """停止监控"""
         self.running = False
+
+    async def monitor_violations(self):
+        """违规分享自动监控：周期扫全量历史分享，违规的自动取消。
+
+        和 monitor_audit_status 分开跑：那个只查 share_links 表里登记过的分享码，
+        覆盖不到「整理分享」模块直接生成的分享；这个走 list_all_my_shares 全量扫。
+        """
+        import cleanup_service
+        # 启动后先等一会，避免和启动期的其它 115 请求撞一起
+        await asyncio.sleep(20)
+        while self.running:
+            try:
+                cfg = cleanup_service.monitor_config()
+                if cfg["enabled"] and self.client:
+                    cleanup_service._monitor_state["running"] = True
+                    await cleanup_service.run_violation_scan(self.client)
+            except Exception:
+                logger.exception("违规自动监控异常")
+            finally:
+                cleanup_service._monitor_state["running"] = False
+            # 间隔可能运行时被改，重新读
+            try:
+                wait = cleanup_service.monitor_config()["interval"]
+            except Exception:
+                wait = cleanup_service.DEFAULT_INTERVAL
+            # 分片 sleep，让 stop_monitoring 能更快生效
+            for _ in range(max(1, wait // 5)):
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
 
 
 # 全局任务服务实例

@@ -8,12 +8,14 @@
   share_state = 7    已过期 → 默认不清理，extra_states=[7] 可连它一起取消
 """
 import asyncio
+import json
 import logging
 import time
+from datetime import datetime
 from typing import Dict, Any, List, Optional
 
 from p115_client import P115Client
-from database import TaskModel, ShareLinkModel, file_fingerprint
+from database import TaskModel, ShareLinkModel, SettingsModel, file_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -22,21 +24,39 @@ VIOLATION_STATES = {6}
 # APP 里标红「违规」的另一依据：内含违规文件（have_vio_file=1）。
 # 这类分享 share_state 仍为 1（正常）但内容已被标记违规，默认一并清理。
 CLEAN_HAVE_VIO_FILE = True
+# 整理模块产出的分享（notes 以此开头）不因 have_vio_file 被自动取消——
+# 实测这类分享的 have_vio_file 会偶发置 1，但内容本身正常，取消了会连播放一起挂。
+PROTECTED_NOTES_PREFIX = "整理分享自动生成"
 # 防风控：每条取消之间的间隔（秒）
 CANCEL_INTERVAL = float(__import__("os").getenv("CLEANUP_CANCEL_INTERVAL", "2"))
 
 
-def _is_violation(s: Dict[str, Any], target_states: set, include_vio_file: bool) -> bool:
+def _is_violation(s: Dict[str, Any], target_states: set, include_vio_file: bool,
+                  protected: Optional[set] = None) -> bool:
     st = int(s.get("share_state") or 0)
     if st in target_states:
         return True
     if include_vio_file and int(s.get("have_vio_file") or 0) == 1:
+        # 整理产出的分享（自己生成的作品目录）不因 have_vio_file 被误判取消。
+        # 实测 2026-11-30：这类分享的 have_vio_file 会偶发置 1，但内容正常。
+        if protected and s.get("share_code") in protected:
+            return False
         return True
     return False
 
 
+def _protected_share_codes() -> set:
+    """整理产出的分享码白名单——这些分享不参与 have_vio_file 取消。"""
+    try:
+        return ShareLinkModel.get_share_codes_by_notes_prefix(PROTECTED_NOTES_PREFIX)
+    except Exception:
+        logger.warning("读取保护白名单失败", exc_info=True)
+        return set()
+
+
 def scan_shares(client: P115Client, target_states: Optional[set] = None,
-                include_vio_file: bool = CLEAN_HAVE_VIO_FILE) -> Dict[str, Any]:
+                include_vio_file: bool = CLEAN_HAVE_VIO_FILE,
+                protected: Optional[set] = None) -> Dict[str, Any]:
     """扫描全部历史分享，返回按状态分组的统计与违规明细。"""
     all_shares = client.list_all_my_shares()
     by_state: Dict[int, List[Dict[str, Any]]] = {}
@@ -44,13 +64,20 @@ def scan_shares(client: P115Client, target_states: Optional[set] = None,
         st = int(s.get("share_state") or 0)
         by_state.setdefault(st, []).append(s)
     ts = target_states if target_states is not None else set(VIOLATION_STATES)
-    violations = [s for s in all_shares if _is_violation(s, ts, include_vio_file)]
+    if protected is None:
+        protected = _protected_share_codes()
+    violations = [s for s in all_shares if _is_violation(s, ts, include_vio_file, protected)]
+    skipped = [s for s in all_shares
+               if s.get("share_code") in protected
+               and int(s.get("share_state") or 0) not in ts
+               and int(s.get("have_vio_file") or 0) == 1]
     return {
         "total": len(all_shares),
         "all": all_shares,
         "state_counts": {k: len(v) for k, v in by_state.items()},
         "vio_file_count": sum(1 for s in all_shares if int(s.get("have_vio_file") or 0) == 1),
         "violations": violations,
+        "protected_skipped": skipped,
     }
 
 
@@ -113,10 +140,12 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
 
     scan = scan_shares(client, target_states=target_states, include_vio_file=CLEAN_HAVE_VIO_FILE)
     targets = scan["violations"]
+    skipped_protected = scan.get("protected_skipped") or []
 
     TaskModel.update(task_id, total=len(targets), progress=0,
                      message=f"扫描完成：共 {scan['total']} 条，待清理 {len(targets)} 条"
-                             f"（状态 {sorted(target_states)} 或内含违规文件 have_vio_file=1）")
+                             f"（状态 {sorted(target_states)} 或内含违规文件 have_vio_file=1）"
+                             f"，保护跳过 {len(skipped_protected)} 条整理分享")
 
     preview = [{
         "share_code": s.get("share_code"),
@@ -129,10 +158,15 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
 
     if dry_run:
         TaskModel.update(task_id, status="completed", progress=len(targets),
-                         message=f"预演完成：将取消 {len(targets)} 条违规分享（含 {scan['vio_file_count']} 条内含违规文件，未实际执行）",
+                         message=f"预演完成：将取消 {len(targets)} 条违规分享（含 {scan['vio_file_count']} 条内含违规文件，未实际执行）"
+                                 f"，保护跳过 {len(skipped_protected)} 条整理分享",
                          result=_json({"dry_run": True, "to_cancel": preview,
                                        "state_counts": scan["state_counts"],
-                                       "vio_file_count": scan["vio_file_count"]}))
+                                       "vio_file_count": scan["vio_file_count"],
+                                       "protected_skipped": [
+                                           {"share_code": s.get("share_code"),
+                                            "share_title": s.get("share_title")}
+                                           for s in skipped_protected]}))
         return
 
     success, fail = 0, 0
@@ -165,3 +199,161 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
 def _json(obj) -> str:
     import json
     return json.dumps(obj, ensure_ascii=False)
+
+
+# ---------- 违规分享自动监控 ----------
+
+# 监控运行状态（供接口查询）。
+# 落 settings 表持久化 —— 之前只存内存，守护进程一重启「已自动取消 N 条」就归零，
+# 用户在界面上看不到任何"监控干过活"的痕迹，以为监控没生效。
+_MONITOR_STATE_KEY = "vio_monitor_state"
+
+_monitor_state = {
+    "enabled": True,
+    "interval": 300,          # 秒
+    "last_scan": None,        # 时间戳
+    "last_total": 0,
+    "last_violations": 0,
+    "canceled_total": 0,      # 累计自动取消数
+    "last_canceled": [],
+    "running": False,
+    "error": "",
+}
+
+DEFAULT_INTERVAL = 300
+MIN_INTERVAL = 60
+
+
+def _load_monitor_state():
+    """从 settings 表恢复监控运行状态。"""
+    try:
+        raw = SettingsModel.get(_MONITOR_STATE_KEY, "") or ""
+        if not raw:
+            return
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            for k in ("last_scan", "last_total", "last_violations",
+                      "canceled_total", "last_canceled"):
+                if k in data:
+                    _monitor_state[k] = data[k]
+    except Exception:
+        logger.warning("恢复违规监控状态失败", exc_info=True)
+
+
+def _save_monitor_state():
+    """把监控运行状态写回 settings 表。"""
+    try:
+        SettingsModel.set(_MONITOR_STATE_KEY, json.dumps(
+            {k: _monitor_state[k] for k in
+             ("last_scan", "last_total", "last_violations",
+              "canceled_total", "last_canceled")},
+            ensure_ascii=False))
+    except Exception:
+        logger.warning("保存违规监控状态失败", exc_info=True)
+
+
+_load_monitor_state()
+
+
+def monitor_config() -> Dict[str, Any]:
+    """从 settings 读监控开关与间隔。"""
+    enabled = (SettingsModel.get("violation_autoclean", "1") or "1").strip().lower()
+    enabled = enabled not in ("0", "false", "no", "off")
+    try:
+        interval = int(SettingsModel.get("violation_monitor_interval", "") or DEFAULT_INTERVAL)
+    except (TypeError, ValueError):
+        interval = DEFAULT_INTERVAL
+    interval = max(MIN_INTERVAL, interval)
+    return {"enabled": enabled, "interval": interval}
+
+
+def set_monitor_config(enabled: Optional[bool] = None, interval: Optional[int] = None):
+    if enabled is not None:
+        SettingsModel.set("violation_autoclean", "1" if enabled else "0")
+        _monitor_state["enabled"] = bool(enabled)
+    if interval is not None:
+        interval = max(MIN_INTERVAL, int(interval))
+        SettingsModel.set("violation_monitor_interval", str(interval))
+        _monitor_state["interval"] = interval
+
+
+def monitor_status() -> Dict[str, Any]:
+    cfg = monitor_config()
+    return {**_monitor_state, "enabled": cfg["enabled"], "interval": cfg["interval"]}
+
+
+async def run_violation_scan(client: Optional[P115Client] = None,
+                             cancel: Optional[bool] = None) -> Dict[str, Any]:
+    """扫全量历史分享 → 违规的自动取消。
+
+    :param cancel: True=真取消；None=按监控开关决定；False=只扫不取消。
+    """
+    if client is None:
+        from task_service import task_service
+        client = task_service.client
+    if not client:
+        return {"success": False, "message": "未登录 115 账号"}
+
+    cfg = monitor_config()
+    should_cancel = cfg["enabled"] if cancel is None else bool(cancel)
+
+    try:
+        scan = scan_shares(client)
+    except Exception as e:
+        logger.exception("违规监控扫描失败")
+        _monitor_state["error"] = str(e)
+        return {"success": False, "message": f"扫描失败: {e}"}
+
+    targets = scan["violations"]
+    canceled: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+
+    if should_cancel and targets:
+        for idx, s in enumerate(targets):
+            code = s.get("share_code")
+            title = s.get("share_title")
+            try:
+                r = client.cancel_share(code)
+                if r.get("state"):
+                    canceled.append({"share_code": code, "share_title": title})
+                    logger.info(f"[违规监控] 已自动取消分享 {code} ({title})")
+                    _remember_violation(client, code, title)
+                else:
+                    failed.append({"share_code": code, "error": r.get("error") or str(r)})
+            except Exception as e:
+                failed.append({"share_code": code, "error": str(e)})
+                logger.exception(f"[违规监控] 取消分享异常 {code}: {e}")
+            if idx < len(targets) - 1:
+                await asyncio.sleep(CANCEL_INTERVAL)
+
+    _monitor_state.update({
+        "last_scan": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "last_total": scan["total"],
+        "last_violations": len(targets),
+        "canceled_total": _monitor_state.get("canceled_total", 0) + len(canceled),
+        "last_canceled": canceled[-20:],
+        "running": False,
+        "error": "",
+    })
+    _save_monitor_state()
+    return {
+        "success": True,
+        "total": scan["total"],
+        "violations": len(targets),
+        "violation_list": [{
+            "share_code": s.get("share_code"),
+            "share_title": s.get("share_title"),
+            "share_state": s.get("share_state"),
+            "have_vio_file": s.get("have_vio_file"),
+        } for s in targets],
+        "protected_skipped": [{
+            "share_code": s.get("share_code"),
+            "share_title": s.get("share_title"),
+            "have_vio_file": s.get("have_vio_file"),
+        } for s in (scan.get("protected_skipped") or [])],
+        "canceled": canceled,
+        "failed": failed,
+        "auto_canceled": should_cancel,
+        "state_counts": scan["state_counts"],
+    }
+

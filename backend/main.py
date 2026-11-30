@@ -129,7 +129,18 @@ class CleanupRequest(BaseModel):
 class LibraryOrganizeRequest(BaseModel):
     sources: List[str]                      # 源目录（cid 或绝对路径）
     library_cid: str                        # 视频根目录 cid（整理后作品文件夹放这里）
-    dry_run: bool = True
+    dry_run: bool = False                   # 默认正式执行；true=只出计划不动网盘
+    delete_after: Optional[bool] = None     # 分享成功后删作品文件夹（=删源）；None=跟随全局「保留源文件」设置
+
+
+class LibraryConfigRequest(BaseModel):
+    sources: Optional[str] = None           # 源目录列表（每行一个）
+    library_cid: Optional[str] = None       # 视频根目录 cid
+    dry_run: Optional[bool] = None          # 是否预演
+    delete_after: Optional[bool] = None     # 分享成功后是否删作品文件夹（删源）
+    dir_template: Optional[str] = None      # 作品目录名模板
+    episode_template: Optional[str] = None  # 剧集文件名模板
+    movie_template: Optional[str] = None     # 电影文件名模板
 
 
 @app.on_event("startup")
@@ -545,11 +556,16 @@ async def export_links(format: str = "csv"):
 # --- 模式与重生成（必须注册在 /api/strm/{filename} 之前，避免 mode 被当成文件名） ---
 
 class StrmModeRequest(BaseModel):
-    mode: str  # redirect | direct
+    mode: Optional[str] = None  # redirect | direct
     external_base_url: Optional[str] = None
     strm_upload_enabled: Optional[bool] = None   # 是否同步上传 STRM 到 115
     strm_upload_cid: Optional[str] = None        # 115 上的 STRM 根目录 cid
     cleanup_after_share: Optional[bool] = None   # 分享成功后是否删网盘源（默认不删）
+    # 转存 / 整理配置（在设置侧栏编辑，持久化，刷新不丢）
+    target_cid: Optional[str] = None             # 转存目录 A 的 cid（空=根目录）
+    library_cid: Optional[str] = None            # 整理目标目录 B 的 cid
+    auto_organize: Optional[bool] = None         # 转存后是否自动刮削整理
+    share_as_folder: Optional[bool] = None       # 整目录分享（剔违规集）
 
 
 @app.get("/api/strm/mode")
@@ -563,15 +579,20 @@ async def get_strm_mode():
             "strm_upload_enabled": SettingsModel.get("strm_upload_enabled", "0") == "1",
             "strm_upload_cid": SettingsModel.get("strm_upload_cid", ""),
             "cleanup_after_share": task_service._cleanup_after_share(),
+            "target_cid": SettingsModel.get("target_cid", "") or "",
+            "library_cid": SettingsModel.get("library_cid", "") or "",
+            "auto_organize": SettingsModel.get("auto_organize", "1") == "1",
+            "share_as_folder": SettingsModel.get("share_as_folder", "1") == "1",
         },
     }
 
 
 @app.post("/api/strm/mode")
 async def set_strm_mode(request: StrmModeRequest):
-    if request.mode not in ("redirect", "direct"):
-        raise HTTPException(status_code=400, detail="mode 必须是 redirect 或 direct")
-    SettingsModel.set("strm_mode", request.mode)
+    if request.mode is not None:
+        if request.mode not in ("redirect", "direct"):
+            raise HTTPException(status_code=400, detail="mode 必须是 redirect 或 direct")
+        SettingsModel.set("strm_mode", request.mode)
     if request.external_base_url is not None:
         SettingsModel.set("external_base_url", request.external_base_url.strip())
     if request.strm_upload_enabled is not None:
@@ -580,7 +601,31 @@ async def set_strm_mode(request: StrmModeRequest):
         SettingsModel.set("strm_upload_cid", request.strm_upload_cid.strip())
     if request.cleanup_after_share is not None:
         SettingsModel.set("cleanup_after_share", "1" if request.cleanup_after_share else "0")
+    if request.target_cid is not None:
+        SettingsModel.set("target_cid", request.target_cid.strip())
+    if request.library_cid is not None:
+        SettingsModel.set("library_cid", request.library_cid.strip())
+    if request.auto_organize is not None:
+        SettingsModel.set("auto_organize", "1" if request.auto_organize else "0")
+    if request.share_as_folder is not None:
+        SettingsModel.set("share_as_folder", "1" if request.share_as_folder else "0")
     return {"success": True, "data": {"message": "已保存，点「重新生成全部」让存量 STRM 按新模式重写"}}
+
+
+@app.post("/api/strm/sync")
+async def sync_strm():
+    """手动触发 STRM 巡检：本地 STRM 与 115 媒体库比对，缺失的自动补传。
+
+    后台也会定时跑（STRM_SYNC_INTERVAL，默认 10 分钟），这个接口是给
+    用户「刚整理完想立刻补齐」用的。
+    """
+    import asyncio as _asyncio
+    try:
+        result = await _asyncio.to_thread(task_service.sync_strm_to_115)
+    except Exception as e:
+        logger.exception("STRM 巡检失败")
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"success": True, "data": result}
 
 
 @app.post("/api/strm/regenerate/{link_id}")
@@ -591,7 +636,7 @@ async def regenerate_strm(link_id: int):
         raise HTTPException(status_code=404, detail="记录不存在")
     pickcode = link.get("saved_pickcode") or ""
     try:
-        if SettingsModel.get("strm_mode", "redirect") == "redirect":
+        if (SettingsModel.get("strm_mode") or "").strip() == "redirect":
             task_service._generate_strm(link_id, "", link.get("file_name") or f"video_{link_id}")
         elif pickcode:
             task_service._generate_strm(link_id, pickcode, link.get("file_name") or f"video_{link_id}")
@@ -618,7 +663,7 @@ async def batch_regenerate_strm(request: dict):
             if not link:
                 continue
             pickcode = link.get("saved_pickcode") or ""
-            if SettingsModel.get("strm_mode", "redirect") == "redirect" or pickcode:
+            if (SettingsModel.get("strm_mode") or "").strip() == "redirect" or pickcode:
                 task_service._generate_strm(lid, pickcode, link.get("file_name") or f"video_{lid}")
                 ok += 1
             else:
@@ -944,8 +989,10 @@ async def media_scan(request: dict = None):
                 continue
             info = regex_parse_safe(fname)
             strm_path = link.get("strm_path")
+            # 识别不出标题 → 用原始文件名兜底，避免入库一条空名记录
+            name = (info.get("title") or "").strip() or fname.rsplit(".", 1)[0].strip() or fname
             MediaModel.upsert(
-                name=info["title"], category=info["category"], year=info.get("year"),
+                name=name, category=info["category"], year=info.get("year"),
                 season=info.get("season"), episode=info.get("episode"),
                 source_link_id=link["id"], source_name=fname,
                 strm_path=strm_path,
@@ -1171,7 +1218,88 @@ async def list_my_shares(offset: int = 0, limit: int = 100):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+# ---------- 违规分享自动监控 ----------
+
+@app.get("/api/cleanup/monitor")
+async def get_violation_monitor():
+    """查询违规自动监控状态（开关、间隔、上次扫描结果、累计取消数）。"""
+    return {"success": True, "data": cleanup_service.monitor_status()}
+
+
+class MonitorConfigRequest(BaseModel):
+    enabled: Optional[bool] = None      # 是否开启自动监控
+    interval: Optional[int] = None      # 扫描间隔（秒，最小 60）
+    scan_now: bool = False              # 立即扫一次
+    cancel: Optional[bool] = None       # 立即扫描时是否真取消（None=按开关）
+
+
+@app.post("/api/cleanup/monitor")
+async def set_violation_monitor(req: MonitorConfigRequest):
+    """修改违规自动监控配置，或立即手动扫一次。"""
+    try:
+        if req.enabled is not None or req.interval is not None:
+            cleanup_service.set_monitor_config(enabled=req.enabled, interval=req.interval)
+        if req.scan_now:
+            client = get_client()
+            if not client.cookies:
+                raise HTTPException(status_code=400, detail="请先登录115账号")
+            r = await cleanup_service.run_violation_scan(client, cancel=req.cancel)
+            return {"success": r.get("success", False), "data": {**r,
+                    **cleanup_service.monitor_status()}}
+        return {"success": True, "data": cleanup_service.monitor_status()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ============ 模块 B：媒体库整理分享 ============
+
+@app.get("/api/library/config")
+async def get_library_config():
+    """整理分享模块的配置（源目录 / 视频根目录 cid / 预演开关 / 删源开关），刷新不丢"""
+    return {"success": True, "data": {
+        "sources": SettingsModel.get("lib_sources", "") or "",
+        "library_cid": SettingsModel.get("lib_library_cid", "") or "",
+        "dry_run": SettingsModel.get("lib_dry_run", "0") == "1",
+        "delete_after": SettingsModel.get("lib_delete_after", "") == "1",
+        "dir_template": SettingsModel.get("lib_dir_template", "") or library_service.DEFAULT_DIR_TEMPLATE,
+        "episode_template": SettingsModel.get("lib_episode_template", "") or library_service.DEFAULT_EPISODE_TEMPLATE,
+        "movie_template": SettingsModel.get("lib_movie_template", "") or library_service.DEFAULT_MOVIE_TEMPLATE,
+        "template_vars": library_service._TEMPLATE_VARS,
+    }}
+
+
+@app.post("/api/library/config")
+async def set_library_config(req: LibraryConfigRequest):
+    if req.sources is not None:
+        SettingsModel.set("lib_sources", req.sources)
+    if req.library_cid is not None:
+        SettingsModel.set("lib_library_cid", req.library_cid.strip())
+    if req.dry_run is not None:
+        SettingsModel.set("lib_dry_run", "1" if req.dry_run else "0")
+    if req.delete_after is not None:
+        SettingsModel.set("lib_delete_after", "1" if req.delete_after else "0")
+    if req.dir_template is not None:
+        SettingsModel.set("lib_dir_template", req.dir_template.strip())
+    if req.episode_template is not None:
+        SettingsModel.set("lib_episode_template", req.episode_template.strip())
+    if req.movie_template is not None:
+        SettingsModel.set("lib_movie_template", req.movie_template.strip())
+    return {"success": True, "data": {"message": "已保存"}}
+
+
+async def _run_library_organize(task_id: int, client, source_cids, library_cid,
+                                dry_run: bool, delete_after: bool):
+    """跑整理流程并兜底异常——不让任务永远卡在 running。"""
+    try:
+        await library_service.organize_and_share(
+            task_id, client, source_cids, library_cid,
+            dry_run=dry_run, delete_after=delete_after)
+    except Exception as e:
+        logger.exception("媒体库整理异常: %s", e)
+        TaskModel.update(task_id, status="failed", message=f"整理失败: {e}")
+
 
 @app.post("/api/library/organize")
 async def library_organize(req: LibraryOrganizeRequest):
@@ -1186,14 +1314,17 @@ async def library_organize(req: LibraryOrganizeRequest):
         # 解析源目录与根目录（支持 cid 或绝对路径）
         source_cids = [library_service.resolve_cid(client, s.strip()) for s in req.sources if s.strip()]
         library_cid = library_service.resolve_cid(client, req.library_cid.strip())
+        # 是否删源：请求显式指定优先，否则跟随全局「保留网盘源文件」设置
+        delete_after = task_service._cleanup_after_share() if req.delete_after is None else req.delete_after
         task_id = TaskModel.create("library_organize")
         asyncio.create_task(
-            library_service.organize_and_share(task_id, client, source_cids, library_cid,
-                                               dry_run=req.dry_run)
+            _run_library_organize(task_id, client, source_cids, library_cid,
+                                   dry_run=req.dry_run, delete_after=delete_after)
         )
         return {"success": True, "data": {"task_id": task_id,
                 "message": ("预演扫描已启动" if req.dry_run else "媒体库整理已启动"),
-                "source_cids": source_cids, "library_cid": library_cid}}
+                "source_cids": source_cids, "library_cid": library_cid,
+                "delete_after": delete_after}}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:

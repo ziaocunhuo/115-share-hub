@@ -6,8 +6,10 @@ TMDB 识别与刮削服务（参考影搜 jysearch / CloudMediaHub 实现）。
 - 海报：https://image.tmdb.org/t/p/w500{poster_path}
 - 国内访问 TMDB 通常需要代理，tmdb_proxy 支持 http(s):// 和 socks5://
 """
+import asyncio
 import re
 import logging
+from collections import defaultdict
 from typing import Dict, Any, List, Optional
 
 import httpx
@@ -65,26 +67,52 @@ async def _search(query: str, language: str, api_key: str, proxy: str) -> List[D
 
 
 def _pick_best(results: List[Dict[str, Any]], title: str, year: Optional[int]) -> Optional[Dict[str, Any]]:
-    """打分选最佳匹配：标题重合 +10，年份 ±1 +8（±2 +4），外加热度加权。"""
+    """打分选最佳匹配：标题重合 +10，年份 ±1 +8（±2 +4），外加热度加权。
+
+    两级消歧：
+    1) 按 tmdb id 聚合——同一部片在不同 language 下返回不同 title/original_title，
+       合并它们的名称集合一起参与匹配（否则中文语言下英文片名永远匹配不上）。
+    2) 按 original_title 聚簇消歧——同名不同片（如《君たちはどう生きるか》1960 版 vs 2023 版），
+       有年份取年份最近的，无年份取热度最高的。
+    """
     t = clean_title_for_match(title).lower().replace(" ", "")
     if not t:
         return None
-    best, best_score = None, 0.0
+
+    # 1) 按 id 聚合
+    agg: Dict[Any, Dict[str, Any]] = {}
     for r in results:
-        name = (r.get("title") or r.get("name") or "").lower().replace(" ", "")
-        orig = (r.get("original_title") or r.get("original_name") or "").lower().replace(" ", "")
+        rid = r.get("id")
+        if rid is None:
+            continue
+        cur = agg.get(rid)
+        if cur is None:
+            agg[rid] = {
+                "r": r, "names": set(), "origs": set(),
+                "year": _year_of(r), "pop": float(r.get("popularity") or 0),
+            }
+            cur = agg[rid]
+        cur["names"].add((r.get("title") or r.get("name") or "").lower().replace(" ", ""))
+        cur["origs"].add((r.get("original_title") or r.get("original_name") or "").lower().replace(" ", ""))
+    if not agg:
+        return None
+
+    scored = []
+    for rid, a in agg.items():
+        names = {n for n in a["names"] if n}
+        origs = {o for o in a["origs"] if o}
         score = 0.0
-        if t and (t in name or name in t):
-            score += 10
-        if t and (t in orig or orig in t):
-            score += 6
-        date = r.get("release_date") or r.get("first_air_date") or ""
-        try:
-            ry = int(date[:4])
-        except (ValueError, TypeError):
-            ry = None
-        if year and ry:
-            diff = abs(ry - int(year))
+        # 短标题（≤2 字符，如 "25"）只允许完全相等，避免子串误命中
+        if len(t) <= 2:
+            if t in names or t in origs:
+                score += 10
+        else:
+            if any(t in n or n in t for n in names):
+                score += 10
+            if any(t in o or o in t for o in origs):
+                score += 6
+        if year and a["year"]:
+            diff = abs(a["year"] - int(year))
             if diff == 0:
                 score += 8
             elif diff == 1:
@@ -93,10 +121,39 @@ def _pick_best(results: List[Dict[str, Any]], title: str, year: Optional[int]) -
                 score += 2
             else:
                 score -= 3
-        score += min(float(r.get("popularity") or 0) / 200.0, 2.0)
-        if score > best_score:
-            best, best_score = r, score
-    return best if best_score >= 6 else None  # 阈值：至少标题相关
+        score += min(a["pop"] / 200.0, 2.0)
+        scored.append({
+            "r": a["r"], "score": score, "year": a["year"], "pop": a["pop"],
+            "orig": (sorted(origs)[0] if origs else (sorted(names)[0] if names else f"__{rid}")),
+        })
+
+    # 2) 同名作品聚簇消歧（同一 original_title 的不同 id = 不同作品）
+    clusters: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for s in scored:
+        clusters[s["orig"]].append(s)
+    for members in clusters.values():
+        if len(members) < 2:
+            continue
+        if year:
+            members.sort(key=lambda s: (abs((s["year"] or 9999) - int(year)), -s["pop"]))
+        else:
+            members.sort(key=lambda s: -s["pop"])
+        keep = members[0]
+        for s in members[1:]:
+            # 被淘汰者评分不得高于保留者太多（否则可能是不同作品）
+            if keep["score"] - s["score"] <= 2:
+                s["score"] -= 100
+
+    best = max(scored, key=lambda s: s["score"])
+    return best["r"] if best["score"] >= 6 else None  # 阈值：至少标题相关
+
+
+def _year_of(r: Dict[str, Any]) -> Optional[int]:
+    date = r.get("release_date") or r.get("first_air_date") or ""
+    try:
+        return int(date[:4])
+    except (ValueError, TypeError):
+        return None
 
 
 async def _detail(tmdb_id: int, media_type: str, language: str, api_key: str, proxy: str) -> Dict[str, Any]:
@@ -109,7 +166,8 @@ async def _detail(tmdb_id: int, media_type: str, language: str, api_key: str, pr
 
 
 async def scrape(title: str, year: Optional[int] = None,
-                 category: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                 category: Optional[str] = None,
+                 retries: int = 2) -> Optional[Dict[str, Any]]:
     """TMDB 刮削：识别名称 → 中文名/年份/海报/简介/评分。
 
     返回 {tmdb_id, media_type, name, original_name, year, poster_url, overview, rating} 或 None。
@@ -117,32 +175,50 @@ async def scrape(title: str, year: Optional[int] = None,
     cfg = get_tmdb_config()
     if not cfg["api_key"]:
         return None
-    try:
-        results = await _search(clean_title_for_match(title), cfg["language"], cfg["api_key"], cfg["proxy"])
-        if not results:
-            return None
-        if category in ("movie", "tv"):
-            filtered = [r for r in results if r.get("media_type") == category]
-            results = filtered or results
-        best = _pick_best(results, title, year)
-        if not best:
-            return None
-        detail = await _detail(best["id"], best["media_type"], cfg["language"], cfg["api_key"], cfg["proxy"])
-        date = detail.get("release_date") or detail.get("first_air_date") or ""
-        poster_path = detail.get("poster_path") or ""
-        return {
-            "tmdb_id": str(detail.get("id") or ""),
-            "media_type": best["media_type"],
-            "name": detail.get("title") or detail.get("name") or title,
-            "original_name": detail.get("original_title") or detail.get("original_name") or "",
-            "year": int(date[:4]) if date[:4].isdigit() else year,
-            "poster_url": f"{TMDB_IMAGE_BASE}/w500{poster_path}" if poster_path else "",
-            "overview": (detail.get("overview") or "").strip(),
-            "rating": round(float(detail.get("vote_average") or 0), 1),
-        }
-    except Exception as e:
-        logger.warning(f"TMDB 刮削失败: {e}")
+    for attempt in range(retries + 1):
+        try:
+            return await _scrape_once(title, year, category, cfg)
+        except Exception as e:
+            logger.warning(f"TMDB 刮削失败(第{attempt+1}次) {title!r}: {e!r}")
+            if attempt < retries:
+                await asyncio.sleep(1.0 + attempt)
+    return None
+
+
+async def _scrape_once(title: str, year: Optional[int], category: Optional[str],
+                       cfg: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    query = clean_title_for_match(title)
+    if not query:
         return None
+    results = await _search(query, cfg["language"], cfg["api_key"], cfg["proxy"])
+    # 中文语言下搜英文片名只返回中文标题（如 "The Boy and the Heron" → 「你想活出怎样的人生」），
+    # 打分匹配不上 → 再用英文语言搜一次（返回原名 title/原名 original_title）。
+    if results and not _pick_best(results, title, year):
+        alt_lang = "en-US" if cfg["language"] != "en-US" else "zh-CN"
+        alt = await _search(query, alt_lang, cfg["api_key"], cfg["proxy"])
+        if alt:
+            results = results + alt
+    if not results:
+        return None
+    if category in ("movie", "tv"):
+        filtered = [r for r in results if r.get("media_type") == category]
+        results = filtered or results
+    best = _pick_best(results, title, year)
+    if not best:
+        return None
+    detail = await _detail(best["id"], best["media_type"], cfg["language"], cfg["api_key"], cfg["proxy"])
+    date = detail.get("release_date") or detail.get("first_air_date") or ""
+    poster_path = detail.get("poster_path") or ""
+    return {
+        "tmdb_id": str(detail.get("id") or ""),
+        "media_type": best["media_type"],
+        "name": detail.get("title") or detail.get("name") or title,
+        "original_name": detail.get("original_title") or detail.get("original_name") or "",
+        "year": int(date[:4]) if date[:4].isdigit() else year,
+        "poster_url": f"{TMDB_IMAGE_BASE}/w500{poster_path}" if poster_path else "",
+        "overview": (detail.get("overview") or "").strip(),
+        "rating": round(float(detail.get("vote_average") or 0), 1),
+    }
 
 
 async def test_connection() -> Dict[str, Any]:
