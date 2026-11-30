@@ -856,6 +856,22 @@
                 <p class="sub" style="margin-top:8px">双击目录进入；文件可下载到本机</p>
             </div>
         </el-dialog>
+
+        <!-- 内嵌视频播放器：video 元素用媒体管线加载，不受 115 CDN 的
+             Content-Disposition: attachment 影响（顶层导航才会被强制下载） -->
+        <el-dialog v-model="playerVisible" :title="playerTitle" width="min(96vw, 1100px)"
+            top="3vh" :close-on-click-modal="false" destroy-on-close @closed="playerUrl = ''">
+            <video v-if="playerUrl" :src="playerUrl" controls autoplay playsinline
+                style="width:100%;max-height:80vh;background:#000;border-radius:6px"></video>
+            <p class="sub" style="margin:10px 0 0">浏览器不支持该编码（如 HEVC/H.265）会黑屏——点右上角「外部播放」用 VLC / Infuse 打开。</p>
+            <template #footer>
+                <a v-if="playerUrl" :href="playerUrl" target="_blank" rel="noopener"
+                    style="text-decoration:none">
+                    <el-button type="primary" plain>外部播放器打开（复制此地址到 VLC/Infuse）</el-button>
+                </a>
+                <el-button @click="closePlayer">关闭</el-button>
+            </template>
+        </el-dialog>
     </div>
 
     <footer class="app-footer">115 Share Hub · 转存 · 分享 · STRM · 媒体库 · WebDAV · AI 改名</footer>

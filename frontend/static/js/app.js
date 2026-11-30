@@ -18,6 +18,19 @@ const app = createApp({
         // ---------- 基础 ----------
         const activeTab = ref('dashboard');
         const loading = ref(false);
+        // 内嵌视频播放器：避免顶层跳转触发 115 CDN 的 Content-Disposition: attachment 强制下载
+        const playerVisible = ref(false);
+        const playerUrl = ref('');
+        const playerTitle = ref('');
+        const openPlayer = (title, url) => {
+            playerTitle.value = title || '播放';
+            playerUrl.value = url;
+            playerVisible.value = true;
+        };
+        const closePlayer = () => {
+            playerVisible.value = false;
+            playerUrl.value = '';   // 清空 src 让浏览器停止加载/发声
+        };
         const isMobile = ref(window.innerWidth < 768);
         window.addEventListener('resize', () => { isMobile.value = window.innerWidth < 768; });
 
@@ -548,7 +561,7 @@ const app = createApp({
 
         const playLink = (link) => {
             const name = (link.file_name || 'video').replace(/[\\/:*?"<>|]/g, ' ');
-            window.open(`/play/${link.id}/${encodeURIComponent(name)}`, '_blank');
+            openPlayer(name, `/play/${link.id}/${encodeURIComponent(name)}`);
         };
 
         const playLinkByName = (strmName) => {
@@ -558,8 +571,8 @@ const app = createApp({
                 .then(j => {
                     const content = j.data && j.data.content || '';
                     const m = content.match(/\/play\/(\d+)/);
-                    if (m) window.open(`/play/${m[1]}/${encodeURIComponent(strmName.replace(/\.strm$/i, ''))}`, '_blank');
-                    else if (content.startsWith('http')) window.open(content, '_blank');
+                    if (m) openPlayer(strmName.replace(/\.strm$/i, ''), `/play/${m[1]}/${encodeURIComponent(strmName.replace(/\.strm$/i, ''))}`);
+                    else if (content.startsWith('http')) openPlayer(strmName, content);
                     else ElMessage.warning('该 STRM 无可播放地址');
                 });
         };
@@ -598,7 +611,8 @@ const app = createApp({
 
         const playMedia = (m) => {
             if (!m.source_link_id) { ElMessage.warning('该条目没有关联的播放源'); return; }
-            window.open(`/play/${m.source_link_id}/${encodeURIComponent((m.strm_name || m.name) || 'video.mp4')}`, '_blank');
+            const name = (m.strm_name || m.name || 'video.mp4');
+            openPlayer(name, `/play/${m.source_link_id}/${encodeURIComponent(name)}`);
         };
 
         const removeMedia = async (m) => {
@@ -977,7 +991,8 @@ const app = createApp({
             processPasteText, loadLinks, viewLinkDetail, deleteLink, exportLinks,
             isLinkChecked, toggleMobileSelect, toggleMobileSelectAll, allMobileChecked, someMobileChecked, batchDeleteLinks,
             loadStrmFiles, saveStrmMode, batchRegenerate, viewStrmContent, downloadStrm,
-            playLink, playLinkByName,
+            playLink, playLinkByName, openPlayer, closePlayer,
+            playerVisible, playerUrl, playerTitle,
             loadMedia, scanMedia, showMediaDetail, playMedia, removeMedia, aiRenameOne,
             scrapeMediaOne, scrapeAllMedia, loadTmdbCfg, saveTmdbCfg, testTmdb,
             saveDavServer, saveDavEnabled, addDavConn, removeDavConn, testDavConn, browseDavConn, browseDavPath, parentPath, joinDavPath, downloadDavFile,
