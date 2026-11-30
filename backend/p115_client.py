@@ -493,6 +493,31 @@ class P115Client:
             logger.warning("115 上传失败: %s", resp)
         return resp
 
+    def get_share_download_url(self, share_code: str, receive_code: str,
+                                file_id: str) -> str:
+        """对分享内文件直取下载/播放直链，**无需转存**。
+
+        关键点：不调 /share/receive，因此不会撞 errno 4200045（文件已接收）——
+        即使源文件已从自己网盘删除，只要分享（my_share_code）没被审核取消，
+        就能用这条接口拿到带时效的直链（?t=过期时间戳），播放必须每次动态取。
+
+        桥接 pip 包 p115client（m115 RSA 加密 POST proapi.115.com/app/share/downurl），
+        用本实例已登录 cookies 构造临时实例调用，不抢本会话连接。
+
+        :return: 直链 URL 字符串；失败抛异常。
+        """
+        import p115client as _p115pkg  # 延迟导入，未安装时不影响其余功能
+        if not self.cookies:
+            raise RuntimeError("115 未登录，无法取分享直链")
+        up_client = _p115pkg.P115Client(self.cookies)
+        share_url = f"https://115.com/s/{share_code}?password={receive_code or ''}"
+        url = up_client.share_download_url(str(file_id), share_url=share_url, app="chrome")
+        # P115URL 是 str 子类，str() 即直链；也兼容 dict 返回
+        out = str(url) if not isinstance(url, dict) else str(url.get("url") or "")
+        if not out or not out.startswith("http"):
+            raise RuntimeError(f"share/downurl 未返回有效直链: {url!r}")
+        return out
+
 
 def generate_qrcode_base64(image_bytes: bytes) -> str:
     """将二维码图片转换为base64"""
