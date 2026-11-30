@@ -549,6 +549,7 @@ class StrmModeRequest(BaseModel):
     external_base_url: Optional[str] = None
     strm_upload_enabled: Optional[bool] = None   # 是否同步上传 STRM 到 115
     strm_upload_cid: Optional[str] = None        # 115 上的 STRM 根目录 cid
+    cleanup_after_share: Optional[bool] = None   # 分享成功后是否删网盘源（默认不删）
 
 
 @app.get("/api/strm/mode")
@@ -561,6 +562,7 @@ async def get_strm_mode():
             "external_base_url_auto": task_service._external_base(),
             "strm_upload_enabled": SettingsModel.get("strm_upload_enabled", "0") == "1",
             "strm_upload_cid": SettingsModel.get("strm_upload_cid", ""),
+            "cleanup_after_share": task_service._cleanup_after_share(),
         },
     }
 
@@ -576,6 +578,8 @@ async def set_strm_mode(request: StrmModeRequest):
         SettingsModel.set("strm_upload_enabled", "1" if request.strm_upload_enabled else "0")
     if request.strm_upload_cid is not None:
         SettingsModel.set("strm_upload_cid", request.strm_upload_cid.strip())
+    if request.cleanup_after_share is not None:
+        SettingsModel.set("cleanup_after_share", "1" if request.cleanup_after_share else "0")
     return {"success": True, "data": {"message": "已保存，点「重新生成全部」让存量 STRM 按新模式重写"}}
 
 

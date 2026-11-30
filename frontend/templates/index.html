@@ -150,6 +150,12 @@
                                         </el-form-item>
                                         <el-form-item v-if="autoOrganize">
                                             <div class="opts-row">
+                                                <el-switch v-model="keepSource" active-text="保留网盘源文件（推荐：删源后播放会失效）"
+                                                    inactive-text="分享成功后删除源文件"></el-switch>
+                                            </div>
+                                        </el-form-item>
+                                        <el-form-item v-if="autoOrganize">
+                                            <div class="opts-row">
                                                 <el-switch v-model="strmUpload115" active-text="STRM 同步上传到 115"
                                                     inactive-text="STRM 仅存本地"></el-switch>
                                                 <el-cascader v-if="strmUpload115" v-model="selectedStrmUploadCid" :options="directoryTree"

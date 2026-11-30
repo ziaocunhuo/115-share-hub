@@ -79,6 +79,7 @@ const app = createApp({
         const autoOrganize = ref(true);          // 转存后是否刮削整理到 B
         const selectedLibraryCid = ref(null);    // 整理目标目录 B
         const shareAsFolder = ref(true);         // 按作品整目录分享（剔除违规集）
+        const keepSource = ref(true);            // 保留网盘源文件（默认开，删源会导致播放失效）
         const strmUpload115 = ref(false);        // STRM 同步上传到 115
         const selectedStrmUploadCid = ref(null); // 115 上的 STRM 根目录
         const recentLinks = ref([]);
@@ -343,6 +344,14 @@ const app = createApp({
                 }
                 if (autoOrganize.value) {
                     payload.share_as_folder = !!shareAsFolder.value;
+                    // 处理前持久化 keepSource 到 settings（任务线程读 settings 决定是否删源）
+                    try {
+                        await fetch('/api/strm/mode', {
+                            method: 'POST', headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ mode: strmModeEdit.value,
+                                                   cleanup_after_share: !keepSource.value })
+                        });
+                    } catch (e) { /* ignore，不阻塞主流程 */ }
                     if (strmUpload115.value) {
                         if (!selectedStrmUploadCid.value) {
                             ElMessage.warning('已开启 STRM 上传，请选择 115 上的 STRM 根目录');
@@ -487,6 +496,8 @@ const app = createApp({
                     externalBaseUrl.value = r.data.external_base_url || '';
                     strmUpload115.value = !!r.data.strm_upload_enabled;
                     strmUploadCidText.value = r.data.strm_upload_cid || '';
+                    keepSource.value = r.data.cleanup_after_share !== undefined
+                        ? !r.data.cleanup_after_share : true;
                 }
             } catch (e) { /* ignore */ }
         };
@@ -952,7 +963,7 @@ const app = createApp({
             qrcodeImage, qrcodeToken, qrcodeStatus, qrcodeMessage, qrcodeStatusText, qrcodeStatusType,
             cookieInput,
             extractedLinks, pasteText, selectedTargetCid, directoryTree, autoOrganize, selectedLibraryCid, recentLinks,
-            shareAsFolder, strmUpload115, selectedStrmUploadCid,
+            shareAsFolder, keepSource, strmUpload115, selectedStrmUploadCid,
             links, totalLinks, currentPage, pageSize, filterStatus, linkSelection, mobileChecked,
             strmFiles, strmMode, strmModeEdit, externalBaseUrl, strmUploadCidText,
             mediaItems, mediaCategory, mediaKeyword, mediaCounts, mediaTotal,

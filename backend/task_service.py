@@ -52,6 +52,19 @@ class TaskService:
             self.client = P115Client(cookies)
             return True
         return False
+
+    @staticmethod
+    def _cleanup_after_share() -> bool:
+        """运行时是否删源：优先 settings.cleanup_after_share，未设则用 config 默认。
+
+        默认不删源——删源后播放重存必撞 115 errno 4200045，源一删就永远播不了。
+        """
+        v = (SettingsModel.get("cleanup_after_share") or "").strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+        return CLEANUP_AFTER_SHARE
     
     async def process_share_links(self, task_id: int, links: List[Dict[str, str]],
                                   target_cid: Optional[str] = None,
@@ -295,7 +308,7 @@ class TaskService:
                     fail_count += 1
 
                 # 清理 A 目录残留：转存产生的子文件夹（视频已移到 B，剩空壳/字幕残留）
-                if CLEANUP_AFTER_SHARE:
+                if self._cleanup_after_share():
                     after_ids = self._top_ids(search_cid)
                     leftovers = [nid for nid in set(after_ids) - set(before_ids)
                                  if ("cid" in after_ids[nid] and "fid" not in after_ids[nid])]
@@ -357,11 +370,12 @@ class TaskService:
             return False
         if audit == "passed" and it["pickcode"]:
             self._generate_strm(it["cur_id"], it["pickcode"], it["name"], it["media_info"])
-        if CLEANUP_AFTER_SHARE and audit != "failed":
-            if self.client.delete_files([it["fid"]]).get("state"):
-                ShareLinkModel.update(it["cur_id"], status="completed")
-            else:
-                ShareLinkModel.update(it["cur_id"], status="shared")
+        if audit != "failed":
+            # 审核通过即完成；删源是可选项（默认关，删源会导致播放重存撞 4200045）
+            ShareLinkModel.update(it["cur_id"], status="completed")
+            if self._cleanup_after_share():
+                if self.client.delete_files([it["fid"]]).get("state"):
+                    logger.info(f"已删源文件: {it['name']}")
         return True
 
     def _probe_audit(self, fid: str) -> str:
@@ -449,11 +463,12 @@ class TaskService:
                 if audit == "passed" and it["pickcode"]:
                     self._generate_strm(it["cur_id"], it["pickcode"],
                                         it["name"], it["media_info"])
-                if CLEANUP_AFTER_SHARE and audit != "failed":
-                    if self.client.delete_files([it["fid"]]).get("state"):
-                        ShareLinkModel.update(it["cur_id"], status="completed")
-                    else:
-                        ShareLinkModel.update(it["cur_id"], status="shared")
+                if audit != "failed":
+                    # 审核未失败即完成；删源是可选项（默认关，删源会导致播放重存撞 4200045）
+                    ShareLinkModel.update(it["cur_id"], status="completed")
+                    if self._cleanup_after_share():
+                        if self.client.delete_files([it["fid"]]).get("state"):
+                            logger.info(f"已删源文件: {it['name']}")
                 ok += 1
                 await asyncio.sleep(0.3)
 
@@ -766,9 +781,10 @@ class TaskService:
                                 self._generate_strm(row["id"], pickcode, fname, media_info)
 
                             saved_file_id = row.get("saved_file_id")
-                            if saved_file_id and CLEANUP_AFTER_SHARE and row.get("status") != "completed":
-                                self.client.delete_files([saved_file_id])
+                            if row.get("status") != "completed":
                                 ShareLinkModel.update(row["id"], status="completed")
+                            if saved_file_id and self._cleanup_after_share():
+                                self.client.delete_files([saved_file_id])
                             ShareLinkModel.update(row["id"], audit_status=audit_status)
 
                     elif audit_status == "failed":
@@ -777,7 +793,7 @@ class TaskService:
                         self.client.cancel_share(my_share_code)
                         for row in group_rows:
                             saved_file_id = row.get("saved_file_id")
-                            if saved_file_id and CLEANUP_AFTER_SHARE and row.get("status") != "completed":
+                            if saved_file_id and self._cleanup_after_share():
                                 self.client.delete_files([saved_file_id])
                             ShareLinkModel.update(
                                 row["id"], audit_status="failed", status="canceled",
