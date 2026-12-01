@@ -3,7 +3,8 @@ AI 识别分类改名服务。
 
 - OpenAI 兼容接口（/v1/chat/completions），配置存 settings 表：ai_api_url / ai_api_key / ai_model
 - 文件名识别：LLM 优先，正则兜底；输出统一结构：
-  {title, original_title, year, season, episode, category: movie|tv, new_name, confidence, source}
+  {title, original_title, year, season, episode, category, new_name, confidence, source}
+  category 取六分类键：movie/tv/variety/anime/cartoon/doc
 - 规范命名规则：
     电影:  Title (Year).ext
     剧集:  Title (Year) S01E01.ext
@@ -16,6 +17,7 @@ from typing import Dict, Any, List, Optional, Tuple
 import httpx
 
 from database import SettingsModel
+import category_rules
 
 logger = logging.getLogger(__name__)
 
@@ -307,9 +309,14 @@ async def _call_llm(api_url: str, api_key: str, model: str, user_prompt: str,
 
 
 _SYSTEM_PROMPT = """你是影视文件名识别引擎。对输入的每个视频文件名，识别出：
-title(中文或原名标题，不含年份和集数), year(年份数字，无则null), season(季数字，无则null), episode(集数字，无则null), category("movie"或"tv")。
-判定规则：有集数信息(如S01E01/第X集/EP01)或明确剧名结构 → tv，否则 movie。
-只输出 JSON 数组，每个元素 {"index": 序号, "title": "...", "year": 数字或null, "season": 数字或null, "episode": 数字或null, "category": "movie"|"tv"}，不要输出任何其它文字。"""
+title(中文或原名标题，不含年份和集数), year(年份数字，无则null), season(季数字，无则null), episode(集数字，无则null), category。
+category 只能取以下六个之一："movie"(电影) "tv"(电视剧) "variety"(综艺/真人秀) "anime"(动漫/动画作品) "cartoon"(儿童动画片) "doc"(纪录片)。
+判定规则：
+- 有集数信息(如S01E01/第X集/EP01)或明确剧名结构 → tv/variety/anime/cartoon/doc 之一，否则 movie。
+- 综艺、真人秀、脱口秀、比赛节目 → variety。
+- 动画作品且面向儿童/低龄(儿童动画、少儿频道内容) → cartoon；面向青少年/成人(番剧、动画电影) → anime。
+- 纪录片、纪实节目 → doc。
+只输出 JSON 数组，每个元素 {"index": 序号, "title": "...", "year": 数字或null, "season": 数字或null, "episode": 数字或null, "category": "movie"|"tv"|"variety"|"anime"|"cartoon"|"doc"}，不要输出任何其它文字。"""
 
 
 def _merge_llm_result(llm_item: Dict[str, Any], fallback: Dict[str, Any], file_name: str) -> Dict[str, Any]:
@@ -319,11 +326,16 @@ def _merge_llm_result(llm_item: Dict[str, Any], fallback: Dict[str, Any], file_n
     year = llm_item.get("year") or fallback.get("year")
     season = llm_item.get("season") if llm_item.get("season") is not None else fallback.get("season")
     episode = llm_item.get("episode") if llm_item.get("episode") is not None else fallback.get("episode")
-    category = llm_item.get("category") if llm_item.get("category") in ("movie", "tv") else fallback["category"]
-    if season or episode:
+    raw_cat = llm_item.get("category")
+    if raw_cat and category_rules.is_valid_category(raw_cat):
+        category = category_rules.normalize_category(raw_cat)
+    else:
+        category = category_rules.normalize_category(fallback["category"])
+    # 有集号但被判成电影 → 归到电视剧（电影不会有分集）
+    if (season or episode) and category == "movie":
         category = "tv"
     safe_title = re.sub(r'[\\/:*?"<>|]', " ", str(title)).strip() or re.sub(r'[\\/:*?"<>|]', " ", stem).strip()
-    if category == "tv":
+    if category_rules.use_episode_naming(category, season, episode):
         new_name = f"{safe_title} ({year or 'Unknown'}) S{int(season or 1):02d}E{int(episode or 1):02d}"
     else:
         new_name = f"{safe_title} ({year or 'Unknown'})"

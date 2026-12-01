@@ -102,7 +102,7 @@
                     <section class="stats-section" :class="{collapsed: isMobile && statsCollapsed}">
                         <!-- 移动端收起态：一行紧凑摘要，点击展开 -->
                         <div v-if="isMobile && statsCollapsed" class="stats-summary" @click="statsCollapsed = false">
-                            <span class="ss-main"><el-icon><Film /></el-icon>媒体入库 <b>{{ stats.media_movie + stats.media_tv }}</b></span>
+                            <span class="ss-main"><el-icon><Film /></el-icon>媒体入库 <b>{{ stats.media_total }}</b></span>
                             <span class="ss-sub">总链接 {{ stats.total }} · 已完成 {{ stats.completed }}</span>
                             <span class="ss-caret"><el-icon><ArrowDown /></el-icon></span>
                         </div>
@@ -115,7 +115,7 @@
                                 <div class="stat-card stat-pending"><div class="stat-icon"><el-icon :size="26"><Clock /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.pending }}</div><div class="stat-label">待处理</div></div></div>
                                 <div class="stat-card stat-shared"><div class="stat-icon"><el-icon :size="26"><Share /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.shared }}</div><div class="stat-label">已分享</div></div></div>
                                 <div class="stat-card stat-completed"><div class="stat-icon"><el-icon :size="26"><CircleCheck /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.completed }}</div><div class="stat-label">已完成</div></div></div>
-                                <div class="stat-card stat-media"><div class="stat-icon"><el-icon :size="26"><Film /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.media_movie + stats.media_tv }}</div><div class="stat-label">媒体入库</div></div></div>
+                                <div class="stat-card stat-media"><div class="stat-icon"><el-icon :size="26"><Film /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.media_total }}</div><div class="stat-label">媒体入库</div></div></div>
                                 <div class="stat-card stat-failed"><div class="stat-icon"><el-icon :size="26"><CircleClose /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.failed }}</div><div class="stat-label">失败</div></div></div>
                             </div>
                         </div>
@@ -124,16 +124,21 @@
                     <section class="content-section">
                         <div class="media-container">
                             <div class="list-toolbar">
-                                <el-radio-group v-model="mediaCategory" @change="loadMedia">
-                                    <el-radio-button value="">全部 ({{ mediaTotal }})</el-radio-button>
+                                <el-radio-group v-model="mediaCategory" @change="loadMedia" class="cat-filter">
+                                    <el-radio-button value="">全部 ({{ mediaCounts.all || mediaTotal }})</el-radio-button>
                                     <el-radio-button value="movie">电影 ({{ mediaCounts.movie }})</el-radio-button>
-                                    <el-radio-button value="tv">剧集 ({{ mediaCounts.tv }})</el-radio-button>
+                                    <el-radio-button value="tv">电视剧 ({{ mediaCounts.tv }})</el-radio-button>
+                                    <el-radio-button value="variety">综艺 ({{ mediaCounts.variety }})</el-radio-button>
+                                    <el-radio-button value="anime">动漫 ({{ mediaCounts.anime }})</el-radio-button>
+                                    <el-radio-button value="cartoon">动画片 ({{ mediaCounts.cartoon }})</el-radio-button>
+                                    <el-radio-button value="doc">纪录片 ({{ mediaCounts.doc }})</el-radio-button>
                                 </el-radio-group>
                                 <el-input v-model="mediaKeyword" placeholder="搜索标题" clearable class="media-search" @keyup.enter="loadMedia">
                                     <template #append><el-button @click="loadMedia"><el-icon><Search /></el-icon></el-button></template>
                                 </el-input>
                                 <span class="toolbar-spacer"></span>
                                 <el-button round @click="scrapeAllMedia" :loading="loading" title="对没有海报的条目批量刮削补全封面"><el-icon><icon-picture /></el-icon>补全封面</el-button>
+                                <el-button round @click="reclassifyMedia" :loading="loading" title="按 TMDB 类型重新判定分类（电影/电视剧/综艺/动漫/动画片/纪录片）"><el-icon><Refresh /></el-icon>重新分类</el-button>
                                 <el-button round @click="scanMedia" :loading="loading"><el-icon><Refresh /></el-icon>扫描入库</el-button>
                             </div>
 
@@ -145,7 +150,7 @@
                                         <template v-else>
                                             <span class="poster-letter">{{ (g.representative.name || '?')[0].toUpperCase() }}</span>
                                         </template>
-                                        <span class="poster-cat">{{ g.representative.category === 'tv' ? '剧集' : '电影' }}</span>
+                                        <span class="poster-cat">{{ catLabel(g.representative.category) }}</span>
                                         <span v-if="g.isTv" class="poster-ep">{{ g.episodes.length > 1 ? g.episodes.length + ' 集' : 'S' + String(g.representative.season||1).padStart(2,'0') + 'E' + String(g.representative.episode||1).padStart(2,'0') }}</span>
                                         <span v-else-if="g.episodes.length > 1" class="poster-ep">{{ g.episodes.length }} 源</span>
                                         <span v-if="g.representative.rating" class="poster-rating"><el-icon><Star /></el-icon>{{ g.representative.rating }}</span>
@@ -664,6 +669,10 @@
                             </el-select>
                             <el-button size="small" round @click="scanViolationsNow" :loading="loading" style="margin-left:8px">立即扫描</el-button>
                         </div>
+                        <div class="sb-note" style="margin-top:6px">
+                            <el-switch v-model="autoCancelShares" @change="saveAutoCancel" size="small" active-text="允许自动取消分享" inactive-text="禁止自动取消分享"></el-switch>
+                            <span v-if="vioMonitorStatus && vioMonitorStatus.auto_cancel_reason" class="cfg-hint" style="margin-left:8px">{{ vioMonitorStatus.auto_cancel_reason }}</span>
+                        </div>
                         <div v-if="vioMonitorStatus" class="sb-note" style="margin-top:6px">
                             <span v-if="vioMonitorStatus.last_scan">上次扫描 {{ vioMonitorStatus.last_scan }} · 共 {{ vioMonitorStatus.last_total }} 条分享</span>
                             <span v-else>尚未扫描</span>
@@ -720,9 +729,114 @@
                         <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="结果">
                             <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
                                 <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
-                                <el-tag size="small" round>{{ r.category === 'tv' ? '剧集' : '电影' }}</el-tag>
+                                <el-tag size="small" round>{{ catLabel(r.category) }}</el-tag>
                             </div>
                         </el-alert>
+                    </div>
+                </div>
+                <!-- 盘搜监控 -->
+                <div class="card sb-card-module" :class="{open: fold.pansouCfg}">
+                    <div class="card-h" @click="toggleFold('pansouCfg')">
+                        <div class="ci"><el-icon><Aim /></el-icon></div>
+                        <div class="grow"><h3>盘搜监控</h3><div class="sub">自动抓盘搜 115 分享并入库</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.pansouCfg">
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">启用自动监控</label>
+                                <el-switch v-model="pansouCfg.enabled"></el-switch>
+                            </div>
+                            <div class="cfg-hint">{{ pansouCfg.enabled ? '开：按间隔自动扫描盘搜并入库' : '关：仅可手动点「立即扫描」' }}</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">盘搜地址</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input v-model="pansouCfg.api_base" placeholder="http://localhost:8888" style="flex:1;min-width:180px"></el-input>
+                                <el-button round @click="testPansouConn" :loading="pansouBusy">测试连接</el-button>
+                            </div>
+                            <div class="cfg-hint">可填自建盘搜地址，如 http://192.168.1.100:8888（自建项目 github.com/fish2018/pansou）</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">盘搜账号密码（可选）</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input v-model="pansouCfg.auth_user" placeholder="用户名" style="flex:1;min-width:120px"></el-input>
+                                <el-input v-model="pansouCfg.auth_pass" type="password" placeholder="密码" show-password style="flex:1;min-width:120px"></el-input>
+                            </div>
+                            <div class="cfg-hint">自建实例开了 AUTH_ENABLED 才需要填；留空=免密访问</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">监控关键词（一行一个）</label>
+                            <el-input v-model="pansouKeywordsText" type="textarea" :rows="3" placeholder="例如：&#10;鬼吹灯&#10;庆余年"></el-input>
+                            <div class="cfg-hint">盘搜按这些关键词搜 115 分享；每轮最多处理 10 条分享</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">监控间隔（秒）</label>
+                            <el-select v-model="pansouCfg.interval" style="width:140px">
+                                <el-option :value="60" label="每 1 分钟"></el-option>
+                                <el-option :value="300" label="每 5 分钟"></el-option>
+                                <el-option :value="600" label="每 10 分钟"></el-option>
+                                <el-option :value="1800" label="每 30 分钟"></el-option>
+                                <el-option :value="3600" label="每 1 小时"></el-option>
+                            </el-select>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">每关键词取多少条</label>
+                            <el-input-number v-model="pansouCfg.limit" :min="1" :max="50" controls-position="right" style="width:140px"></el-input-number>
+                            <div class="cfg-hint">按收录时间倒序取最新 N 条（默认 10）</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">作品年份范围</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input-number v-model="pansouCfg.min_year" :min="0" :max="2100" :controls="false" placeholder="下限" style="width:90px"></el-input-number>
+                                <span style="color:var(--text-secondary)">—</span>
+                                <el-input-number v-model="pansouCfg.max_year" :min="0" :max="2100" :controls="false" placeholder="上限" style="width:90px"></el-input-number>
+                            </div>
+                            <div class="cfg-hint">0 表示不限；年份从标题里提取，提取不到默认保留</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">名称黑名单（逗号分隔）</label>
+                            <el-input v-model="pansouBlacklistText" placeholder="例如：国语,720P"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">名称白名单（逗号分隔）</label>
+                            <el-input v-model="pansouWhitelistText" placeholder="留空=不限制；填了则必须命中其一"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">文件格式限制</label>
+                            <el-input v-model="pansouFormatsText" placeholder="留空=所有视频格式；例如 .mkv,.mp4"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">多版本策略</label>
+                            <el-select v-model="pansouCfg.version_strategy" style="width:180px">
+                                <el-option value="highest_quality" label="画质最高"></el-option>
+                                <el-option value="lowest_size" label="体积最小"></el-option>
+                                <el-option value="keep_both" label="两版都保留"></el-option>
+                            </el-select>
+                            <div class="cfg-hint">{{ pansouStrategyHint }}</div>
+                        </div>
+                        <div class="cfg-save-bar">
+                            <span class="cfg-hint" v-if="pansouStatus && pansouStatus.last_scan">上次扫描 {{ pansouStatus.last_scan }} · 候选 {{ pansouStatus.last_total }} · 入库 {{ pansouStatus.last_added }}</span>
+                            <span class="cfg-hint" v-else>尚未扫描</span>
+                            <el-button type="primary" round @click="savePansouCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
+                        </div>
+                        <div class="cfg-row" style="margin-top:10px">
+                            <div class="inline-actions" style="flex-wrap:wrap">
+                                <el-checkbox v-model="pansouDryRun">预演（不转存）</el-checkbox>
+                                <el-button round @click="scanPansouNow" :loading="pansouBusy"><el-icon><Aim /></el-icon>{{ pansouDryRun ? '预演扫描' : '立即扫描' }}</el-button>
+                                <el-button round @click="loadPansouResults" :loading="pansouBusy">查看结果</el-button>
+                            </div>
+                            <div class="cfg-hint" v-if="pansouStatus && pansouStatus.error" style="color:var(--danger)">{{ pansouStatus.error }}</div>
+                        </div>
+                        <div v-if="pansouResults.length" style="margin-top:8px;max-height:300px;overflow:auto">
+                            <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
+                                <div class="ps-row-top">
+                                    <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
+                                    <span class="ps-title">{{ r.note || r.share_code }}</span>
+                                </div>
+                                <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </aside>
@@ -1142,6 +1256,10 @@
                                 </el-select>
                                 <el-button size="small" round @click="scanViolationsNow" :loading="loading" style="margin-left:8px">立即扫描</el-button>
                             </div>
+                            <div class="sb-note" style="margin-top:6px">
+                                <el-switch v-model="autoCancelShares" @change="saveAutoCancel" size="small" active-text="允许自动取消分享" inactive-text="禁止自动取消分享"></el-switch>
+                                <span v-if="vioMonitorStatus && vioMonitorStatus.auto_cancel_reason" class="cfg-hint" style="margin-left:8px">{{ vioMonitorStatus.auto_cancel_reason }}</span>
+                            </div>
                             <div v-if="vioMonitorStatus" class="sb-note" style="margin-top:6px">
                                 <span v-if="vioMonitorStatus.last_scan">上次扫描 {{ vioMonitorStatus.last_scan }} · 共 {{ vioMonitorStatus.last_total }} 条分享</span>
                                 <span v-else>尚未扫描</span>
@@ -1198,9 +1316,115 @@
                             <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="结果">
                                 <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
                                     <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
-                                    <el-tag size="small" round>{{ r.category === 'tv' ? '剧集' : '电影' }}</el-tag>
+                                    <el-tag size="small" round>{{ catLabel(r.category) }}</el-tag>
                                 </div>
                             </el-alert>
+                        </div>
+                    </div>
+
+                    <!-- 盘搜监控 -->
+                    <div class="card sb-card-module" :class="{open: fold.pansouCfg}">
+                        <div class="card-h" @click="toggleFold('pansouCfg')">
+                            <div class="ci"><el-icon><Aim /></el-icon></div>
+                            <div class="grow"><h3>盘搜监控</h3><div class="sub">自动抓盘搜 115 分享并入库</div></div>
+                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                        </div>
+                        <div class="card-b" v-show="fold.pansouCfg">
+                            <div class="cfg-row">
+                                <div class="cfg-sw">
+                                    <label class="cfg-lbl">启用自动监控</label>
+                                    <el-switch v-model="pansouCfg.enabled"></el-switch>
+                                </div>
+                                <div class="cfg-hint">{{ pansouCfg.enabled ? '开：按间隔自动扫描盘搜并入库' : '关：仅可手动点「立即扫描」' }}</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">盘搜地址</label>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                    <el-input v-model="pansouCfg.api_base" placeholder="http://localhost:8888" style="flex:1;min-width:180px"></el-input>
+                                    <el-button round @click="testPansouConn" :loading="pansouBusy">测试连接</el-button>
+                                </div>
+                                <div class="cfg-hint">可填自建盘搜地址，如 http://192.168.1.100:8888（自建项目 github.com/fish2018/pansou）</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">盘搜账号密码（可选）</label>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                    <el-input v-model="pansouCfg.auth_user" placeholder="用户名" style="flex:1;min-width:120px"></el-input>
+                                    <el-input v-model="pansouCfg.auth_pass" type="password" placeholder="密码" show-password style="flex:1;min-width:120px"></el-input>
+                                </div>
+                                <div class="cfg-hint">自建实例开了 AUTH_ENABLED 才需要填；留空=免密访问</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">监控关键词（一行一个）</label>
+                                <el-input v-model="pansouKeywordsText" type="textarea" :rows="3" placeholder="例如：&#10;鬼吹灯&#10;庆余年"></el-input>
+                                <div class="cfg-hint">盘搜按这些关键词搜 115 分享；每轮最多处理 10 条分享</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">监控间隔（秒）</label>
+                                <el-select v-model="pansouCfg.interval" style="width:140px">
+                                    <el-option :value="60" label="每 1 分钟"></el-option>
+                                    <el-option :value="300" label="每 5 分钟"></el-option>
+                                    <el-option :value="600" label="每 10 分钟"></el-option>
+                                    <el-option :value="1800" label="每 30 分钟"></el-option>
+                                    <el-option :value="3600" label="每 1 小时"></el-option>
+                                </el-select>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">每关键词取多少条</label>
+                                <el-input-number v-model="pansouCfg.limit" :min="1" :max="50" controls-position="right" style="width:140px"></el-input-number>
+                                <div class="cfg-hint">按收录时间倒序取最新 N 条（默认 10）</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">作品年份范围</label>
+                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                    <el-input-number v-model="pansouCfg.min_year" :min="0" :max="2100" :controls="false" placeholder="下限" style="width:90px"></el-input-number>
+                                    <span style="color:var(--text-secondary)">—</span>
+                                    <el-input-number v-model="pansouCfg.max_year" :min="0" :max="2100" :controls="false" placeholder="上限" style="width:90px"></el-input-number>
+                                </div>
+                                <div class="cfg-hint">0 表示不限；年份从标题里提取，提取不到默认保留</div>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">名称黑名单（逗号分隔）</label>
+                                <el-input v-model="pansouBlacklistText" placeholder="例如：国语,720P"></el-input>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">名称白名单（逗号分隔）</label>
+                                <el-input v-model="pansouWhitelistText" placeholder="留空=不限制；填了则必须命中其一"></el-input>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">文件格式限制</label>
+                                <el-input v-model="pansouFormatsText" placeholder="留空=所有视频格式；例如 .mkv,.mp4"></el-input>
+                            </div>
+                            <div class="cfg-row">
+                                <label class="cfg-lbl">多版本策略</label>
+                                <el-select v-model="pansouCfg.version_strategy" style="width:180px">
+                                    <el-option value="highest_quality" label="画质最高"></el-option>
+                                    <el-option value="lowest_size" label="体积最小"></el-option>
+                                    <el-option value="keep_both" label="两版都保留"></el-option>
+                                </el-select>
+                                <div class="cfg-hint">{{ pansouStrategyHint }}</div>
+                            </div>
+                            <div class="cfg-save-bar">
+                                <span class="cfg-hint" v-if="pansouStatus && pansouStatus.last_scan">上次扫描 {{ pansouStatus.last_scan }} · 候选 {{ pansouStatus.last_total }} · 入库 {{ pansouStatus.last_added }}</span>
+                                <span class="cfg-hint" v-else>尚未扫描</span>
+                                <el-button type="primary" round @click="savePansouCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
+                            </div>
+                            <div class="cfg-row" style="margin-top:10px">
+                                <div class="inline-actions" style="flex-wrap:wrap">
+                                    <el-checkbox v-model="pansouDryRun">预演（不转存）</el-checkbox>
+                                    <el-button round @click="scanPansouNow" :loading="pansouBusy"><el-icon><Aim /></el-icon>{{ pansouDryRun ? '预演扫描' : '立即扫描' }}</el-button>
+                                    <el-button round @click="loadPansouResults" :loading="pansouBusy">查看结果</el-button>
+                                </div>
+                                <div class="cfg-hint" v-if="pansouStatus && pansouStatus.error" style="color:var(--danger)">{{ pansouStatus.error }}</div>
+                            </div>
+                            <div v-if="pansouResults.length" style="margin-top:8px;max-height:300px;overflow:auto">
+                                <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
+                                    <div class="ps-row-top">
+                                        <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
+                                        <span class="ps-title">{{ r.note || r.share_code }}</span>
+                                    </div>
+                                    <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
+                                </div>
+                            </div>
                         </div>
                     </div>
                 </aside>
@@ -1255,9 +1479,9 @@
                         <h3>{{ selectedMedia.name }}
                             <el-tag v-if="selectedMedia.rating" size="small" type="warning" effect="dark" round style="margin-left:4px"><el-icon><Star /></el-icon>{{ selectedMedia.rating }}</el-tag>
                         </h3>
-                        <p class="sub">{{ selectedMedia.category === 'tv' ? '剧集' : '电影' }}{{ selectedMedia.year ? ' · ' + selectedMedia.year : '' }}
+                        <p class="sub">{{ catLabel(selectedMedia.category) }}{{ selectedMedia.year ? ' · ' + selectedMedia.year : '' }}
                             <el-tag v-if="selectedMedia.__episodeCount" size="small" round style="margin-left:6px">{{ selectedMedia.__isTv ? '共 ' + selectedMedia.__episodeCount + ' 集' : selectedMedia.__episodeCount + ' 个播放源' }}</el-tag>
-                            <el-tag v-else-if="selectedMedia.category==='tv' && selectedMedia.season" size="small" round style="margin-left:6px">S{{ String(selectedMedia.season).padStart(2,'0') }}E{{ String(selectedMedia.episode||1).padStart(2,'0') }}</el-tag>
+                            <el-tag v-else-if="isEpisodeCat(selectedMedia.category) && selectedMedia.season" size="small" round style="margin-left:6px">S{{ String(selectedMedia.season).padStart(2,'0') }}E{{ String(selectedMedia.episode||1).padStart(2,'0') }}</el-tag>
                             <el-tag size="small" type="info" round style="margin-left:6px">{{ {ai:'AI', tmdb:'TMDB', regex:'规则'}[selectedMedia.identify_source] || '规则' }}</el-tag>
                         </p>
                         <p class="sub" v-if="selectedMedia.original_name && selectedMedia.original_name !== selectedMedia.name">原名：{{ selectedMedia.original_name }}</p>

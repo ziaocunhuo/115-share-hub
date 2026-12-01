@@ -117,10 +117,21 @@ def init_db():
                 file_size INTEGER,
                 in_library INTEGER DEFAULT 1,
                 identify_source TEXT DEFAULT 'regex',
+                version INTEGER DEFAULT 1,
+                quality TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # 迁移：版本/画质列必须在建表之后补，否则新库建出来没有这两列
+        for ddl in (
+            "ALTER TABLE media_items ADD COLUMN version INTEGER DEFAULT 1",
+            "ALTER TABLE media_items ADD COLUMN quality TEXT",
+        ):
+            try:
+                conn.execute(ddl)
+            except sqlite3.OperationalError:
+                pass  # 列已存在
         try:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_media_name ON media_items(name)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_media_cat ON media_items(category)")
@@ -351,6 +362,23 @@ class ShareLinkModel:
             return [dict(row) for row in rows]
 
     @staticmethod
+    def get_by_source_share(share_code: str,
+                            notes_prefix: Optional[str] = None) -> List[Dict[str, Any]]:
+        """按「来源分享码」查历史记录。
+
+        盘搜自动监控用它判断某个盘搜分享是否已处理过（避免反复请求 115）。
+        注意区分 share_code（来源分享）和 my_share_code（我方生成的分享）。
+        """
+        sql = "SELECT * FROM share_links WHERE share_code = ?"
+        args: List[Any] = [share_code]
+        if notes_prefix:
+            sql += " AND notes LIKE ?"
+            args.append(notes_prefix + "%")
+        sql += " ORDER BY id ASC"
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    @staticmethod
     def get_share_codes_by_notes_prefix(notes_prefix: str) -> set:
         """按 notes 前缀取出所有分享码（整理产出的分享用它做保护白名单）。"""
         with get_db() as conn:
@@ -358,6 +386,35 @@ class ShareLinkModel:
                 "SELECT DISTINCT my_share_code FROM share_links "
                 "WHERE notes LIKE ? AND my_share_code IS NOT NULL AND my_share_code <> ''",
                 (notes_prefix + "%",)
+            ).fetchall()
+            return {r[0] for r in rows}
+
+    @staticmethod
+    def get_share_codes_with_saved_file() -> set:
+        """取出「文件仍在自己网盘里」的记录的 my_share_code。
+
+        这类分享取消后播放链路要多绕一层兜底，且通常是用户正在用的正片链接，
+        因此加入违规清理的保护白名单。
+        """
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT my_share_code FROM share_links "
+                "WHERE saved_file_id IS NOT NULL AND saved_file_id <> '' "
+                "AND my_share_code IS NOT NULL AND my_share_code <> ''"
+            ).fetchall()
+            return {r[0] for r in rows}
+
+    @staticmethod
+    def get_all_registered_share_codes() -> set:
+        """取出库里登记过的所有 my_share_code（不限 saved_file_id）。
+
+        只要用户还有一条记录指向这个分享，就说明这是「在用」的链接，
+        自动清理不该动它——取消后播放会立刻断链。
+        """
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT my_share_code FROM share_links "
+                "WHERE my_share_code IS NOT NULL AND my_share_code <> ''"
             ).fetchall()
             return {r[0] for r in rows}
 
@@ -463,17 +520,34 @@ class MediaModel:
                strm_path: Optional[str] = None, strm_name: Optional[str] = None,
                file_size: Optional[int] = None, identify_source: str = "regex",
                poster_url: Optional[str] = None, overview: Optional[str] = None,
-               rating: Optional[float] = None, tmdb_id: Optional[str] = None) -> int:
-        """按 (name, season, episode, category) 去重入库；已存在则更新。
+               rating: Optional[float] = None, tmdb_id: Optional[str] = None,
+               version: int = 1, quality: str = "") -> int:
+        """按 (name, season, episode, category, version) 去重入库；已存在则更新。
 
         poster_url/overview/rating/tmdb_id 为 None 时不触碰（保留旧值）；
         UPDATE 分支仅在值非空时写入，避免刮削失败的空串覆盖掉已有封面。
+
+        version 用于区分同一部作品的多个版本（同一集的 4K / 1080p 各存一条）。
         """
         with get_db() as conn:
             row = conn.execute(
-                "SELECT id FROM media_items WHERE name=? AND category=? AND IFNULL(season,0)=IFNULL(?,0) AND IFNULL(episode,0)=IFNULL(?,0)",
-                (name, category, season, episode),
+                "SELECT id FROM media_items WHERE name=? AND category=? AND IFNULL(season,0)=IFNULL(?,0) "
+                "AND IFNULL(episode,0)=IFNULL(?,0) AND IFNULL(version,1)=?",
+                (name, category, season, episode, int(version or 1)),
             ).fetchone()
+            if not row:
+                # 分类被重新判定过（movie→anime 之类）时，同一条作品会因 category 不同
+                # 落到「精确匹配」之外 → 变成两条重复记录。
+                # 这里放宽到 (name, season, episode, version)，把旧行的 category 更新掉。
+                row = conn.execute(
+                    "SELECT id FROM media_items WHERE name=? AND IFNULL(season,0)=IFNULL(?,0) "
+                    "AND IFNULL(episode,0)=IFNULL(?,0) AND IFNULL(version,1)=? "
+                    "ORDER BY id LIMIT 1",
+                    (name, season, episode, int(version or 1)),
+                ).fetchone()
+                if row:
+                    conn.execute("UPDATE media_items SET category=? WHERE id=?",
+                                 (category, row["id"]))
             if row:
                 sets = ["original_name=IFNULL(?, original_name)", "year=IFNULL(?, year)",
                         "source_link_id=IFNULL(?, source_link_id)",
@@ -490,6 +564,8 @@ class MediaModel:
                     sets.append("rating=?"); vals.append(rating)
                 if tmdb_id:
                     sets.append("tmdb_id=?"); vals.append(tmdb_id)
+                if quality:
+                    sets.append("quality=?"); vals.append(quality)
                 vals.append(row["id"])
                 conn.execute(f"UPDATE media_items SET {', '.join(sets)} WHERE id=?", vals)
                 return row["id"]
@@ -497,11 +573,12 @@ class MediaModel:
                 INSERT INTO media_items
                 (name, original_name, year, category, season, episode, source_link_id,
                  source_name, strm_path, strm_name, file_size, identify_source,
-                 poster_url, overview, rating, tmdb_id)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                 poster_url, overview, rating, tmdb_id, version, quality)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """, (name, source_name, year, category, season, episode, source_link_id,
                   source_name, strm_path, strm_name, file_size, identify_source,
-                  poster_url or "", overview or "", rating or 0, tmdb_id or ""))
+                  poster_url or "", overview or "", rating or 0, tmdb_id or "",
+                  int(version or 1), quality or ""))
             return cur.lastrowid
 
     @staticmethod
@@ -551,7 +628,8 @@ class MediaModel:
                in_library: Optional[int] = None,
                poster_url: Optional[str] = None, overview: Optional[str] = None,
                rating: Optional[float] = None, tmdb_id: Optional[str] = None,
-               original_name: Optional[str] = None):
+               original_name: Optional[str] = None, file_size: Optional[int] = None,
+               source_name: Optional[str] = None, quality: Optional[str] = None):
         updates, values = [], []
         for col, val in (("name", name), ("year", year), ("category", category),
                          ("season", season), ("episode", episode), ("strm_path", strm_path),
@@ -559,7 +637,8 @@ class MediaModel:
                          ("in_library", in_library),
                          ("poster_url", poster_url), ("overview", overview),
                          ("rating", rating), ("tmdb_id", tmdb_id),
-                         ("original_name", original_name)):
+                         ("original_name", original_name), ("file_size", file_size),
+                         ("source_name", source_name), ("quality", quality)):
             if val is not None:
                 updates.append(f"{col}=?")
                 values.append(val)
@@ -568,6 +647,32 @@ class MediaModel:
             values.append(id)
             with get_db() as conn:
                 conn.execute(f"UPDATE media_items SET {', '.join(updates)} WHERE id=?", values)
+
+    @staticmethod
+    def list_by_work(name: Optional[str] = None, tmdb_id: Optional[str] = None,
+                     category: Optional[str] = None) -> List[Dict[str, Any]]:
+        """按作品查出该作品已入库的所有条目（用于「补缺集」与「版本替换」比对）。
+
+        传 tmdb_id 优先（最可靠）；否则按 name 精确匹配。
+        返回按 season/episode/version 排序的记录列表。
+        """
+        sql = "SELECT * FROM media_items WHERE 1=1"
+        params: List[Any] = []
+        if tmdb_id:
+            sql += " AND tmdb_id=?"
+            params.append(tmdb_id)
+        elif name:
+            sql += " AND name=?"
+            params.append(name)
+        else:
+            return []
+        if category:
+            sql += " AND category=?"
+            params.append(category)
+        sql += (" ORDER BY IFNULL(season,0) ASC, IFNULL(episode,0) ASC,"
+                " IFNULL(version,1) ASC, file_size DESC")
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     @staticmethod
     def delete(id: int):

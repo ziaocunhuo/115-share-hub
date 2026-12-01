@@ -21,6 +21,7 @@ from p115_client import P115Client
 from database import TaskModel, SettingsModel, ShareLinkModel, file_fingerprint
 from ai_service import regex_parse, VIDEO_EXT
 import tmdb_service
+import category_rules
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +81,7 @@ _TEMPLATE_VARS = {
     "sxx": "季号 2 位（01）",
     "exx": "集号 2 位（01）",
     "ext": "扩展名（不含点）",
-    "category": "类型（movie/tv）",
+    "category": "类型（movie/tv/variety/anime/cartoon/doc）",
 }
 
 
@@ -191,11 +192,16 @@ def scan_videos(client: P115Client, root_cid: str, root_path: str = "",
 
 
 async def identify_file(client: P115Client, name: str,
-                        parent_name: Optional[str] = None) -> Optional[Dict[str, Any]]:
+                        parent_name: Optional[str] = None,
+                        tmdb_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None
+                        ) -> Optional[Dict[str, Any]]:
     """识别单个视频：regex 解析标题/季集/年份 + TMDB 中文刮削。
 
     :param parent_name: 父目录名。源目录常见「父目录=剧名(年份)，文件=裸集号」，
         文件名本身没剧名时用它兜底（否则每集被当成独立作品）。
+    :param tmdb_cache: 可选的跨文件缓存 dict，键为「标题|年份|分类」。
+        传入后同一作品的多集只刮削一次 TMDB（tmdb_service 本身也有缓存，
+        这里再加一层可避免连缓存键构造和重复查表）。
     :return: 识别结果；标题为空（只有集号/纯年份，猜不出作品）时返回 None，由调用方跳过。
     """
     base = regex_parse(name, fallback_title=parent_name)
@@ -206,15 +212,27 @@ async def identify_file(client: P115Client, name: str,
     # TMDB 取中文名/年份
     tmdb = None
     if tmdb_service.tmdb_enabled():
-        tmdb = await tmdb_service.scrape(base["title"], base.get("year"), base.get("category"))
+        ckey = f"{base['title']}|{base.get('year') or ''}|{base.get('category') or ''}"
+        if tmdb_cache is not None and ckey in tmdb_cache:
+            tmdb = tmdb_cache[ckey]
+        else:
+            tmdb = await tmdb_service.scrape(base["title"], base.get("year"), base.get("category"))
+            if tmdb_cache is not None:
+                tmdb_cache[ckey] = tmdb
     if tmdb:
         title = tmdb.get("name") or base["title"]
         # 年份：原文件/父目录的年份优先，TMDB 年份只在原文件没年份时用，
         # 且未来年份（> 当前年+1）不可信，不采纳。
         year = base.get("year") or _plausible_year(tmdb.get("year"))
-        category = "tv" if tmdb.get("media_type") == "tv" else base["category"]
         season = base.get("season")
         episode = base.get("episode")
+        # 六分类（电影/电视剧/综艺/动漫/动画片/纪录片）——靠 TMDB genre 判定。
+        # 刮削失败（无 genres）时退回原规则判定（movie/tv）。
+        category = category_rules.classify_by_genres(
+            tmdb.get("genres") or [], tmdb.get("media_type") or "movie", title,
+            tmdb.get("keywords") or [])
+        if not (tmdb.get("genres") or []):
+            category = "tv" if tmdb.get("media_type") == "tv" else base["category"]
     else:
         title = base["title"]
         year = base.get("year")
@@ -226,7 +244,7 @@ async def identify_file(client: P115Client, name: str,
     return {
         "title": _safe_name(title),
         "year": year,
-        "category": category,
+        "category": category_rules.normalize_category(category),
         "season": season,
         "episode": episode,
         "quality": quality,
@@ -255,7 +273,6 @@ def _group_key(info: Dict[str, Any]) -> str:
     if tmdb_id:
         return f"tmdb:{tmdb_id}"
     return f"{info['category']}|{info['title']}|{info.get('year') or ''}"
-
 
 def _work_folder_name(info: Dict[str, Any]) -> str:
     """作品目录名：默认 `标题 (年份) {tmdb-60192}`，模板可在设置里改。"""
@@ -337,10 +354,13 @@ async def organize_and_share(
                      message=f"扫描到 {len(all_videos)} 个视频文件，开始识别...")
 
     # 识别（串行调用 TMDB，避免突发请求）
+    # 同作品只刮一次：一部剧 50 集共用一份 TMDB 结果，避免把接口打爆
     identified: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    tmdb_cache: Dict[str, Optional[Dict[str, Any]]] = {}
     for idx, v in enumerate(all_videos):
-        info = await identify_file(client, v["name"], parent_name=v.get("parent_name"))
+        info = await identify_file(client, v["name"], parent_name=v.get("parent_name"),
+                                   tmdb_cache=tmdb_cache)
         if not info or not info.get("title"):
             skipped.append(v)
         else:
@@ -374,10 +394,11 @@ async def organize_and_share(
 
     # 同一集存在多个不同版本（如 WEB-DL 版 + DV 版）→ 只留画质最好的一个。
     # 否则整理后作品目录里会出现 "S01E11【4K WEB-DL】" 和 "S01E11【4K DV】" 两个同集文件。
-    # 只对剧集生效：电影分组内多文件通常是不同版本，各留各的。
+    # 只对分集型作品生效：电影分组内多文件通常是不同版本，各留各的。
     ver_skipped: List[Dict[str, Any]] = []
     for gkey, members in groups.items():
-        if (members[0]["info"].get("category") or "") != "tv":
+        if not category_rules.is_episode_entry(members[0]["info"].get("category"),
+                                              members[0]["info"]):
             continue
         by_ep: Dict[Any, List[Dict[str, Any]]] = defaultdict(list)
         for m in members:
@@ -414,7 +435,9 @@ async def organize_and_share(
         for m in members:
             m_info = m["info"]  # 集号/画质逐集不同，用各文件自己的 info
             ext = _ext(m["name"])
-            new_name = (_episode_file_name(m_info, ext) if m_info["category"] == "tv"
+            new_name = (_episode_file_name(m_info, ext)
+                        if category_rules.use_episode_naming(
+                            m_info.get("category"), m_info.get("season"), m_info.get("episode"))
                         else _movie_file_name(m_info, ext))
             # 同组重名（不同压制版本的同一集）→ 加 " (2)" 后缀，避免 115 移入同目录冲突
             if new_name in used_names:

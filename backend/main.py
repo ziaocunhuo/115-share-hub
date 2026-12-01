@@ -7,7 +7,7 @@ import base64
 import logging
 import threading
 import time
-from typing import Optional, List
+from typing import Optional, List, Tuple, Dict, Any
 from pathlib import Path
 from datetime import datetime
 
@@ -27,6 +27,9 @@ import ai_service
 import tmdb_service
 import cleanup_service
 import library_service
+import category_rules
+import pansou_service
+from ai_service import regex_parse
 from webdav_server import handle_dav, get_dav_credentials, dav_enabled
 from webdav_client import WebDAVClient
 
@@ -724,13 +727,19 @@ async def get_strm_file(filename: str, raw: int = 0):
 
 @app.get("/play/{link_id}")
 @app.get("/play/{link_id}/{file_name}")
-async def play_redirect(link_id: int, file_name: str = "video.mp4"):
-    """302 到真实播放直链。STRM/外部播放器直接打开这个地址即可播放。"""
+async def play_redirect(request: Request, link_id: int, file_name: str = "video.mp4"):
+    """302 到真实播放直链。STRM/外部播放器直接打开这个地址即可播放。
+
+    ⚠️ 必须把**播放器的 User-Agent** 透传给取链逻辑：
+       走自有网盘直链通道时，115 的 CDN 签名绑 UA（URL 里 f=1），
+       播放器用别的 UA 请求 CDN 会 403。用同一个 UA 签名即可正常播放。
+    """
     try:
         from urllib.parse import unquote
         fname = unquote(file_name) if file_name else "video.mp4"
         client = task_service.client or get_client()
-        result = resolve_play_url(client, link_id, fname)
+        ua = request.headers.get("user-agent") if request is not None else None
+        result = resolve_play_url(client, link_id, fname, user_agent=ua)
         return RedirectResponse(result["url"], status_code=302)
     except LookupError:
         raise HTTPException(status_code=404, detail="记录不存在")
@@ -804,20 +813,36 @@ async def ai_recognize(request: dict):
 async def ai_rename_links(request: dict):
     """对分享链接记录执行 AI 改名：重命名 STRM 文件 + 更新链接记录 + 同步媒体库。
     body: {"link_ids": [...], "apply_library": true}
+
+    防超负荷：AI 识别一次批量提交（原本逐条调 = N 次请求），
+    TMDB 刮削靠 tmdb_service 的缓存 + 节流控制频率。
     """
     link_ids = request.get("link_ids") or []
     if not link_ids:
         raise HTTPException(status_code=400, detail="link_ids 不能为空")
     client = task_service.client or get_client()
     results = []
+    # 先取出所有待处理的文件名，一次性批量 AI 识别
+    links: List[Tuple[int, Dict[str, Any], str]] = []
     for lid in link_ids:
         link = ShareLinkModel.get(lid)
         if not link:
             results.append({"link_id": lid, "success": False, "message": "记录不存在"})
             continue
-        fname = link.get("file_name") or ""
+        links.append((lid, link, link.get("file_name") or ""))
+    infos: List[Dict[str, Any]] = []
+    if links:
         try:
-            info = (await ai_service.recognize_names([fname]))[0]
+            infos = await ai_service.recognize_names([f[2] for f in links])
+        except Exception as e:
+            logger.exception("批量 AI 识别失败")
+            infos = []
+        if len(infos) != len(links):
+            infos = list(infos) + [{} for _ in range(len(links) - len(infos))]
+    for (lid, link, fname), info in zip(links, infos):
+        try:
+            if not info:
+                info = regex_parse(fname)
             info = await _tmdb_enrich(info, scrape=request.get("scrape", True))
             new_name = info["new_name"]
             # 重命名 STRM 文件
@@ -893,6 +918,8 @@ async def save_tmdb_config(request: TMDBConfigRequest):
         SettingsModel.set("tmdb_language", request.language.strip() or "zh-CN")
     if request.enabled is not None:
         SettingsModel.set("tmdb_enabled", "1" if request.enabled else "0")
+    # 语言/Key 变了 → 缓存键失效，直接清空
+    tmdb_service.clear_cache()
     return {"success": True, "data": {"message": "TMDB 配置已保存"}}
 
 
@@ -911,7 +938,13 @@ async def _tmdb_enrich(info: dict, scrape: bool = True) -> dict:
                 info["title"] = t["name"]
                 if t.get("year"):
                     info["year"] = t["year"]
-                if t.get("media_type"):
+                # 六分类（电影/电视剧/综艺/动漫/动画片/纪录片）——靠 TMDB genre 判定
+                genres = t.get("genres") or []
+                if genres:
+                    info["category"] = category_rules.classify_by_genres(
+                        genres, t.get("media_type") or "movie", t["name"],
+                        t.get("keywords") or [])
+                elif t.get("media_type"):
                     info["category"] = t["media_type"]
                 info["tmdb"] = t
                 info["source"] = "tmdb"
@@ -929,8 +962,14 @@ async def media_scrape_one(media_id: int):
     t = await tmdb_service.scrape(item.get("name") or "", item.get("year"), item.get("category"))
     if not t:
         return {"success": False, "data": {"message": "TMDB 未命中（检查 Key/代理，或标题太特殊）"}}
+    cat = category_rules.classify_by_genres(t.get("genres") or [],
+                                            t.get("media_type") or "movie",
+                                            t.get("name") or item.get("name") or "",
+                                            t.get("keywords") or [])
+    if not (t.get("genres") or []):
+        cat = t.get("media_type") or item.get("category")
     MediaModel.update(media_id, name=t["name"], year=t.get("year"),
-                      category=t.get("media_type") or item.get("category"),
+                      category=cat,
                       poster_url=t.get("poster_url") or None, overview=t.get("overview") or None,
                       rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
                       original_name=t.get("original_name") or None,
@@ -940,16 +979,45 @@ async def media_scrape_one(media_id: int):
 
 @app.post("/api/media/scrape-all")
 async def media_scrape_all(request: dict = None):
-    """批量 TMDB 刮削：优先刮没有海报的条目。body: {"limit": 50}"""
+    """批量 TMDB 刮削：优先刮没有海报的条目。body: {"limit": 50}
+
+    body.reclassify=True 时，连已有封面的老条目也重刮（只为把 movie/tv 两分类
+    重新判定成六分类），分类不变得不动，避免无谓的写库。
+
+    防限流：
+      - 同名同年的条目只刮一次（一部剧 50 集共用一份结果），其余直接套用。
+      - 每次出网间隔由 tmdb_service._throttle 统一控制。
+    """
     limit = int((request or {}).get("limit") or 50)
+    reclassify = bool((request or {}).get("reclassify"))
     items = MediaModel.list_all(limit=2000)
-    todo = [it for it in items if not it.get("poster_url")][:limit]
+    if reclassify:
+        todo = [it for it in items
+                if not it.get("poster_url") or it.get("category") in ("movie", "tv")][:limit]
+    else:
+        todo = [it for it in items if not it.get("poster_url")][:limit]
     ok = fail = 0
+    # 同作品只刮一次：key = 标题+年份+分类
+    scraped: Dict[str, Optional[Dict[str, Any]]] = {}
     for it in todo:
-        t = await tmdb_service.scrape(it.get("name") or "", it.get("year"), it.get("category"))
+        tkey = "|".join([(it.get("name") or "").strip().lower(),
+                         str(it.get("year") or ""),
+                         it.get("category") or ""])
+        if tkey in scraped:
+            t = scraped[tkey]
+        else:
+            t = await tmdb_service.scrape(it.get("name") or "", it.get("year"),
+                                          it.get("category"))
+            scraped[tkey] = t
         if t:
+            cat = category_rules.classify_by_genres(t.get("genres") or [],
+                                                    t.get("media_type") or "movie",
+                                                    t.get("name") or it.get("name") or "",
+                                                    t.get("keywords") or [])
+            if not (t.get("genres") or []):
+                cat = t.get("media_type") or it.get("category")
             MediaModel.update(it["id"], name=t["name"], year=t.get("year"),
-                              category=t.get("media_type") or it.get("category"),
+                              category=cat,
                               poster_url=t.get("poster_url") or None, overview=t.get("overview") or None,
                               rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
                               original_name=t.get("original_name") or None,
@@ -966,13 +1034,17 @@ async def media_scrape_all(request: dict = None):
 async def media_list(category: Optional[str] = None, keyword: Optional[str] = None,
                      limit: int = 500, offset: int = 0):
     items = MediaModel.list_all(category=category, keyword=keyword, limit=limit, offset=offset)
+    counts = {c: MediaModel.count(category=c) for c in category_rules.ALL_CATEGORIES}
+    counts["all"] = MediaModel.count()
     return {
         "success": True,
         "data": {
             "items": items,
             "total": MediaModel.count(category=category),
-            "movie": MediaModel.count(category="movie"),
-            "tv": MediaModel.count(category="tv"),
+            "counts": counts,
+            # 兼容旧前端字段
+            "movie": counts["movie"],
+            "tv": counts["tv"],
         },
     }
 
@@ -1001,7 +1073,9 @@ async def media_scan(request: dict = None):
                 identify_source="regex",
             )
             added += 1
-    return {"success": True, "data": {"processed": added, "movie": MediaModel.count("movie"), "tv": MediaModel.count("tv")}}
+    counts = {c: MediaModel.count(category=c) for c in category_rules.ALL_CATEGORIES}
+    return {"success": True, "data": {"processed": added, "counts": counts,
+                                      "movie": counts["movie"], "tv": counts["tv"]}}
 
 
 def regex_parse_safe(name: str):
@@ -1176,6 +1250,8 @@ async def get_stats():
                 "failed": failed,
                 "media_movie": MediaModel.count("movie"),
                 "media_tv": MediaModel.count("tv"),
+                "media_total": MediaModel.count(),
+                "media_counts": {c: MediaModel.count(c) for c in category_rules.ALL_CATEGORIES},
             }
         }
     except Exception as e:
@@ -1231,12 +1307,19 @@ class MonitorConfigRequest(BaseModel):
     interval: Optional[int] = None      # 扫描间隔（秒，最小 60）
     scan_now: bool = False              # 立即扫一次
     cancel: Optional[bool] = None       # 立即扫描时是否真取消（None=按开关）
+    auto_cancel: Optional[bool] = None  # 总闸：是否允许自动取消任何分享（None=不动）
 
 
 @app.post("/api/cleanup/monitor")
 async def set_violation_monitor(req: MonitorConfigRequest):
-    """修改违规自动监控配置，或立即手动扫一次。"""
+    """修改违规自动监控配置，或立即手动扫一次。
+
+    auto_cancel 是「自动取消分享」总闸：关掉后，违规监控、审核未通过自动取消、
+    预审探测的临时分享取消——全部只报告不执行。
+    """
     try:
+        if req.auto_cancel is not None:
+            SettingsModel.set("auto_cancel_shares", "1" if req.auto_cancel else "0")
         if req.enabled is not None or req.interval is not None:
             cleanup_service.set_monitor_config(enabled=req.enabled, interval=req.interval)
         if req.scan_now:
@@ -1249,6 +1332,137 @@ async def set_violation_monitor(req: MonitorConfigRequest):
         return {"success": True, "data": cleanup_service.monitor_status()}
     except HTTPException:
         raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ---------- 盘搜自动监控 ----------
+
+@app.get("/api/pansou/config")
+async def get_pansou_config():
+    """查询盘搜监控配置与运行状态。"""
+    try:
+        return {"success": True, "data": pansou_service.get_status()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class PansouConfigRequest(BaseModel):
+    enabled: Optional[bool] = None            # 是否开启自动监控
+    api_base: Optional[str] = None            # 盘搜接口地址（可填自建实例）
+    auth_user: Optional[str] = None           # 自建实例开了 AUTH_ENABLED 时的用户名
+    auth_pass: Optional[str] = None           # 自建实例开了 AUTH_ENABLED 时的密码
+    interval: Optional[int] = None            # 扫描间隔（秒，最小 60）
+    limit: Optional[int] = None               # 每关键词取多少条
+    keywords: Optional[List[str]] = None      # 关键词列表
+    min_year: Optional[int] = None            # 作品年份下限（0=不限）
+    max_year: Optional[int] = None            # 作品年份上限（0=不限）
+    name_blacklist: Optional[List[str]] = None
+    name_whitelist: Optional[List[str]] = None
+    formats: Optional[List[str]] = None       # 文件格式限制，空=所有视频格式
+    version_strategy: Optional[str] = None    # highest_quality / lowest_size / keep_both
+
+
+@app.post("/api/pansou/config")
+async def set_pansou_config(req: PansouConfigRequest):
+    """保存盘搜监控配置。"""
+    try:
+        payload = {k: v for k, v in {
+            "enabled": req.enabled,
+            "api_base": req.api_base,
+            "auth_user": req.auth_user,
+            "auth_pass": req.auth_pass,
+            "interval": req.interval,
+            "limit": req.limit,
+            "keywords": req.keywords,
+            "min_year": req.min_year,
+            "max_year": req.max_year,
+            "name_blacklist": req.name_blacklist,
+            "name_whitelist": req.name_whitelist,
+            "formats": req.formats,
+            "version_strategy": req.version_strategy,
+        }.items() if v is not None}
+        if "version_strategy" in payload and \
+                payload["version_strategy"] not in pansou_service.VERSION_STRATEGIES:
+            raise HTTPException(status_code=400, detail="版本策略不合法")
+        cfg = pansou_service.save_config(payload)
+        return {"success": True, "data": pansou_service.get_status()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+class PansouScanRequest(BaseModel):
+    dry_run: bool = False     # 预演：只列候选，不转存不入库
+
+
+class PansouTestRequest(BaseModel):
+    api_base: Optional[str] = None    # 不传则用已保存的地址
+    auth_user: Optional[str] = None
+    auth_pass: Optional[str] = None
+    keyword: Optional[str] = None     # 测试用关键词，不传取已保存的第一个
+
+
+@app.post("/api/pansou/test")
+async def test_pansou(req: PansouTestRequest):
+    """测试盘搜地址是否可用（调一次搜索，不转存不写库）。"""
+    try:
+        cfg = pansou_service.load_config()
+        if req.api_base:
+            cfg["api_base"] = req.api_base
+        if req.auth_user is not None:
+            cfg["auth_user"] = req.auth_user
+        if req.auth_pass is not None:
+            cfg["auth_pass"] = req.auth_pass
+        base = pansou_service.normalize_api_base(cfg.get("api_base"))
+        kw = (req.keyword or "").strip()
+        if not kw:
+            kws = cfg.get("keywords") or []
+            kw = str(kws[0]).strip() if kws else ""
+        if not kw:
+            kw = "鬼吹灯"
+        items = pansou_service.search(kw, api_base=base, cfg=cfg, limit=3)
+        err = pansou_service.get_status().get("error") or ""
+        return {"success": True, "data": {
+            "api_base": base,
+            "keyword": kw,
+            "count": len(items),
+            "sample": [{"note": i.get("note"), "url": i.get("url"),
+                        "datetime": i.get("datetime")} for i in items[:3]],
+            "error": err,
+        }}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/pansou/scan")
+async def scan_pansou(req: PansouScanRequest):
+    """立即跑一轮盘搜扫描（dry_run=True 时只预演，零转存）。"""
+    try:
+        client = get_client()
+        if not client.cookies:
+            raise HTTPException(status_code=400, detail="请先登录115账号")
+        r = await task_service.run_pansou_scan(dry_run=bool(req.dry_run))
+        if not r.get("success"):
+            raise HTTPException(status_code=409, detail=r.get("error") or "扫描未执行")
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/pansou/results")
+async def get_pansou_results():
+    """最近一次盘搜扫描结果明细。"""
+    try:
+        return {"success": True, "data": {
+            "results": pansou_service.get_results(),
+            "status": pansou_service.get_status(),
+        }}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

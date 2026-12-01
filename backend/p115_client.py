@@ -20,6 +20,27 @@ from config import COOKIE_FILE, USER_AGENT
 
 logger = logging.getLogger(__name__)
 
+# 115 CDN 直链的 ?d= 签名段格式：d=vip-<uid>--1-0（中间是空的）。
+# m115 通道（ufile/download）实测会把 pickcode 填进这个空位，
+# 变成 d=vip-<uid>-<pickcode>-1-0，CDN 校验不过 → 403 "invalid signature"。
+# 这种直链看着正常、点开就 403，只能从 URL 形态上识别出来。
+_CDN_SIG_RE = re.compile(r"[?&]d=vip-[^&]*")
+
+
+def _cdn_url_signature_ok(url: str) -> bool:
+    """检查 CDN 直链的 d= 签名段是否被 pickcode 污染。
+
+    正常形态：d=vip-1656216--1-0
+    坏形态：  d=vip-1656216-d0i3eemo95jkpxyl9-1-0（中间多了一段 pickcode）
+    """
+    m = _CDN_SIG_RE.search(url or "")
+    if not m:
+        return True  # 没有 d= 段，交给实际请求去判断
+    seg = m.group(0).split("=", 1)[1]
+    parts = seg.split("-")
+    # vip-<uid>--1-0 → 5 段且第 3 段为空
+    return len(parts) == 5 and parts[2] == ""
+
 
 class P115Client:
     """115网盘客户端"""
@@ -352,6 +373,8 @@ class P115Client:
             url = str(obj.get("redirect_url") or obj.get("download_url") or "")
         if not url:
             raise RuntimeError("115 未返回播放地址（接口响应正常但无 url）")
+        if not _cdn_url_signature_ok(url):
+            raise RuntimeError("115 返回的直链签名格式异常（d= 段被填充），拒绝使用")
         return {"url": url, "endpoint": "m115"}
 
     @staticmethod
@@ -642,8 +665,14 @@ class P115Client:
         即使源文件已从自己网盘删除，只要分享（my_share_code）没被审核取消，
         就能用这条接口拿到带时效的直链（?t=过期时间戳），播放必须每次动态取。
 
-        桥接 pip 包 p115client（m115 RSA 加密 POST proapi.115.com/app/share/downurl），
-        用本实例已登录 cookies 构造临时实例调用，不抢本会话连接。
+        桥接 pip 包 p115client，用本实例已登录 cookies 构造临时实例调用，
+        不抢本会话连接。
+
+        ⚠️ 端点选择（2026-11-30 实测）：115 风控（errno 4200041「你已被限制接收」）
+        是**按端点分别限流**的——同一时刻 web/desktop/chrome 端点被限，
+        但 android/ios 端点仍能正常返回直链且签名正确（d=vip-xxx--1-0，可 206 播放）。
+        所以这里按 android → ios → chrome → web 的顺序逐个试，拿到直链就返回。
+        另外 990001「登陆超时」是瞬时误报，重试一次通常就好了。
 
         :return: 直链 URL 字符串；失败抛异常。
         """
@@ -652,12 +681,73 @@ class P115Client:
             raise RuntimeError("115 未登录，无法取分享直链")
         up_client = _p115pkg.P115Client(self.cookies)
         share_url = f"https://115.com/s/{share_code}?password={receive_code or ''}"
-        url = up_client.share_download_url(str(file_id), share_url=share_url, app="chrome")
-        # P115URL 是 str 子类，str() 即直链；也兼容 dict 返回
-        out = str(url) if not isinstance(url, dict) else str(url.get("url") or "")
-        if not out or not out.startswith("http"):
-            raise RuntimeError(f"share/downurl 未返回有效直链: {url!r}")
-        return out
+        last_err: Optional[Exception] = None
+        for app in ("android", "ios", "chrome", "web"):
+            for attempt in (0, 1):
+                try:
+                    url = up_client.share_download_url(str(file_id), share_url=share_url, app=app)
+                    # P115URL 是 str 子类，str() 即直链；也兼容 dict 返回
+                    out = str(url) if not isinstance(url, dict) else str(url.get("url") or "")
+                    if out and out.startswith("http"):
+                        return out
+                    last_err = RuntimeError(f"share/downurl({app}) 未返回有效直链: {url!r}")
+                except Exception as e:
+                    last_err = e
+                    msg = str(e)
+                    # 990001 登陆超时：瞬时误报，重试一次
+                    if "990001" in msg and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    break
+        raise RuntimeError(f"share/downurl 全部端点失败: {last_err}")
+
+    def get_own_file_url(self, file_id: str, user_agent: Optional[str] = None) -> str:
+        """取**自己网盘**里某个文件的直链（不依赖任何分享）。
+
+        这是「分享被审核取消、但文件还在自己网盘里」时的兜底通道——
+        不用建分享（建分享接口会被风控 errno 4200040），直接按 fid 取直链。
+
+        ⚠️ UA 绑定（2026-11-30 实测，重要）：
+           自有直链的签名段 ``d=vip-<uid>-<pickcode>-1-0`` 带 pickcode，
+           且 CDN 会校验 **请求 UA 必须与签名时一致**（URL 里 f=1）。
+           用别的 UA 请求 → 403 Forbidden。
+           所以这里必须用**播放器请求本服务时带的那个 User-Agent** 去签名，
+           播放器随后用同一 UA 请求 CDN 才匹配得上。
+           （实测 VLC/3.0.20、Lavf/58.76.1、Emby/3.4.7.0 均可 206。）
+
+           对比 share/downurl 的直链是 ``d=vip-<uid>--1-0``（中间为空）、
+           ``f=`` 为空 → 不绑 UA，跨 UA 都能 206。这是分享通道更省事的原因。
+
+        :param file_id: 自己网盘里的文件 fid
+        :param user_agent: 播放器 UA；为空则用默认（此时直链只对默认 UA 有效）
+        :return: 直链 URL；失败抛异常。
+        """
+        import p115client as _p115pkg
+        if not self.cookies:
+            raise RuntimeError("115 未登录，无法取文件直链")
+        fid = str(file_id).strip()
+        if not fid:
+            raise RuntimeError("缺少文件 fid")
+        ua = user_agent or USER_AGENT
+        last_err: Optional[Exception] = None
+        for app in ("os_windows", "web", "android", "ios", "chrome"):
+            try:
+                up_client = _p115pkg.P115Client(self.cookies)
+                pickcode = up_client.to_pickcode(fid)
+                url = up_client.download_url(pickcode, app=app, user_agent=ua)
+                out = str(url)
+                if out and out.startswith("http"):
+                    return out
+                last_err = RuntimeError(f"ufile/downurl({app}) 未返回有效直链: {url!r}")
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                # 990001 登陆超时：瞬时误报，重试一次
+                if "990001" in msg:
+                    time.sleep(1.5)
+                    continue
+                break
+        raise RuntimeError(f"自有文件直链全部端点失败: {last_err}")
 
 
 def generate_qrcode_base64(image_bytes: bytes) -> str:

@@ -7,10 +7,12 @@ TMDB 识别与刮削服务（参考影搜 jysearch / CloudMediaHub 实现）。
 - 国内访问 TMDB 通常需要代理，tmdb_proxy 支持 http(s):// 和 socks5://
 """
 import asyncio
+import os
 import re
+import time
 import logging
 from collections import defaultdict
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Optional, Tuple
 
 import httpx
 
@@ -20,6 +22,79 @@ logger = logging.getLogger(__name__)
 
 TMDB_API_BASE = "https://api.themoviedb.org/3"
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p"
+
+# ---------- 频率控制（防 TMDB 限流） ----------
+# 命中缓存的刮削不再出网；未命中的请求之间强制最小间隔。
+CACHE_TTL = float(os.getenv("TMDB_CACHE_TTL", str(7 * 24 * 3600)))  # 成功结果缓存秒数
+NEG_CACHE_TTL = float(os.getenv("TMDB_NEG_CACHE_TTL", "600"))  # 失败结果负缓存秒数
+MIN_INTERVAL = float(os.getenv("TMDB_MIN_INTERVAL", "0.8"))  # 两次出网请求最小间隔（秒）
+MAX_PER_MINUTE = int(os.getenv("TMDB_MAX_PER_MINUTE", "40"))  # 每分钟最多请求数
+MAX_CACHE_ENTRIES = 2000
+
+_cache: Dict[str, Tuple[float, Optional[Dict[str, Any]]]] = {}
+_req_lock = asyncio.Lock()
+_last_request = 0.0
+_request_times: List[float] = []
+
+
+def _cache_key(title: str, year: Optional[int], category: Optional[str],
+               language: str) -> str:
+    """缓存键：语言变了结果也会变，必须进键。"""
+    return "|".join([
+        (language or "").strip(),
+        (category or "").strip(),
+        (title or "").strip().lower(),
+        str(year or ""),
+    ])
+
+
+def _cache_get(key: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """读缓存，返回 (是否命中, 值)。命中但值为 None 表示负缓存（近期失败过，别再打）。"""
+    item = _cache.get(key)
+    if not item:
+        return False, None
+    expire, value = item
+    if expire < time.time():
+        _cache.pop(key, None)
+        return False, None
+    return True, value
+
+
+def _cache_set(key: str, value: Optional[Dict[str, Any]], ttl: float):
+    if len(_cache) >= MAX_CACHE_ENTRIES:
+        # 丢最老的一条
+        oldest = min(_cache.items(), key=lambda kv: kv[1][0])[0]
+        _cache.pop(oldest, None)
+    _cache[key] = (time.time() + ttl, value)
+
+
+def clear_cache():
+    """清空刮削缓存（改了 TMDB 语言 / 分类规则后需要）。"""
+    _cache.clear()
+
+
+async def _throttle():
+    """出网前限速：两次 TMDB 请求之间至少间隔 MIN_INTERVAL 秒，
+    且每分钟不超过 MAX_PER_MINUTE 次（超出就排队等，避免撞 TMDB 限流）。
+    """
+    global _last_request
+    async with _req_lock:
+        while True:
+            now = time.monotonic()
+            # 清理 60s 窗口外的旧记录
+            while _request_times and now - _request_times[0] > 60:
+                _request_times.pop(0)
+            wait = _last_request + MIN_INTERVAL - now
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            if len(_request_times) >= MAX_PER_MINUTE:
+                # 本分钟配额用完，等最早那条滑出窗口
+                await asyncio.sleep(max(0.1, 60 - (now - _request_times[0])))
+                continue
+            break
+        _last_request = time.monotonic()
+        _request_times.append(_last_request)
 
 # 标题里的噪音词（用于 TMDB 匹配前清洗）
 _MATCH_NOISE = re.compile(
@@ -58,6 +133,7 @@ def _client(proxy: str = "", timeout: float = 15.0) -> httpx.AsyncClient:
 async def _search(query: str, language: str, api_key: str, proxy: str) -> List[Dict[str, Any]]:
     url = f"{TMDB_API_BASE}/search/multi"
     params = {"api_key": api_key, "query": query, "language": language, "page": 1, "include_adult": "false"}
+    await _throttle()
     async with _client(proxy) as client:
         resp = await client.get(url, params=params)
         resp.raise_for_status()
@@ -158,7 +234,9 @@ def _year_of(r: Dict[str, Any]) -> Optional[int]:
 
 async def _detail(tmdb_id: int, media_type: str, language: str, api_key: str, proxy: str) -> Dict[str, Any]:
     url = f"{TMDB_API_BASE}/{media_type}/{tmdb_id}"
-    params = {"api_key": api_key, "language": language}
+    params = {"api_key": api_key, "language": language,
+              "append_to_response": "keywords"}
+    await _throttle()
     async with _client(proxy) as client:
         resp = await client.get(url, params=params)
         resp.raise_for_status()
@@ -167,22 +245,35 @@ async def _detail(tmdb_id: int, media_type: str, language: str, api_key: str, pr
 
 async def scrape(title: str, year: Optional[int] = None,
                  category: Optional[str] = None,
-                 retries: int = 2) -> Optional[Dict[str, Any]]:
+                 retries: int = 1) -> Optional[Dict[str, Any]]:
     """TMDB 刮削：识别名称 → 中文名/年份/海报/简介/评分。
 
     返回 {tmdb_id, media_type, name, original_name, year, poster_url, overview, rating} 或 None。
+
+    防限流：
+      - 同一 (语言, 分类, 标题, 年份) 直接走内存缓存，不出网（一部剧 50 集只打 1 次 TMDB）。
+      - 未命中时强制最小请求间隔（MIN_INTERVAL）。
+      - 失败结果进负缓存 10 分钟，避免同一个标题反复重试打接口。
     """
     cfg = get_tmdb_config()
     if not cfg["api_key"]:
         return None
+    key = _cache_key(title, year, category, cfg["language"])
+    hit, cached = _cache_get(key)
+    if hit:
+        return cached
+    result = None
     for attempt in range(retries + 1):
         try:
-            return await _scrape_once(title, year, category, cfg)
+            result = await _scrape_once(title, year, category, cfg)
+            break
         except Exception as e:
             logger.warning(f"TMDB 刮削失败(第{attempt+1}次) {title!r}: {e!r}")
             if attempt < retries:
                 await asyncio.sleep(1.0 + attempt)
-    return None
+    # 成功缓存 7 天，失败负缓存 10 分钟
+    _cache_set(key, result, CACHE_TTL if result else NEG_CACHE_TTL)
+    return result
 
 
 async def _scrape_once(title: str, year: Optional[int], category: Optional[str],
@@ -209,6 +300,11 @@ async def _scrape_once(title: str, year: Optional[int], category: Optional[str],
     detail = await _detail(best["id"], best["media_type"], cfg["language"], cfg["api_key"], cfg["proxy"])
     date = detail.get("release_date") or detail.get("first_air_date") or ""
     poster_path = detail.get("poster_path") or ""
+    genres = [g.get("name") for g in (detail.get("genres") or []) if isinstance(g, dict)]
+    # keywords 用于「儿童向」判定（TMDB genre 里没有「儿童」这一类，
+    # 只靠 Family+Animation 会把《汪汪队立大功》《小猪佩奇》误判成「动漫」）
+    keywords = [k.get("name") for k in ((detail.get("keywords") or {}).get("results") or [])
+                if isinstance(k, dict)]
     return {
         "tmdb_id": str(detail.get("id") or ""),
         "media_type": best["media_type"],
@@ -218,6 +314,9 @@ async def _scrape_once(title: str, year: Optional[int], category: Optional[str],
         "poster_url": f"{TMDB_IMAGE_BASE}/w500{poster_path}" if poster_path else "",
         "overview": (detail.get("overview") or "").strip(),
         "rating": round(float(detail.get("vote_average") or 0), 1),
+        # genres 用于六分类判定（电影/电视剧/综艺/动漫/动画片/纪录片）
+        "genres": genres,
+        "keywords": keywords,
     }
 
 

@@ -11,7 +11,7 @@ const { createApp, ref, reactive, onMounted, computed, watch, nextTick } = Vue;
 const { ElMessage, ElMessageBox } = ElementPlus;
 
 const FOLD_KEY = '115hub_fold';
-const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCfg: false, tmdbCfg: false, aiRun: false, login: false, linkList: true, libOrg: false, cleanup: false, transCfg: false };
+const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCfg: false, tmdbCfg: false, aiRun: false, login: false, linkList: true, libOrg: false, cleanup: false, transCfg: false, pansouCfg: false };
 
 const app = createApp({
     setup() {
@@ -83,7 +83,7 @@ const app = createApp({
         });
 
         // ---------- 统计 ----------
-        const stats = reactive({ total: 0, pending: 0, saved: 0, shared: 0, completed: 0, failed: 0, media_movie: 0, media_tv: 0 });
+        const stats = reactive({ total: 0, pending: 0, saved: 0, shared: 0, completed: 0, failed: 0, media_movie: 0, media_tv: 0, media_total: 0, media_counts: {} });
 
         // ---------- 扫码登录 ----------
         const qrcodeImage = ref('');
@@ -135,7 +135,14 @@ const app = createApp({
         const mediaItems = ref([]);
         const mediaCategory = ref('');
         const mediaKeyword = ref('');
-        const mediaCounts = reactive({ movie: 0, tv: 0 });
+        // 六分类：电影 / 电视剧 / 综艺 / 动漫 / 动画片（儿童）/ 纪录片
+        const CAT_LABELS = { movie: '电影', tv: '电视剧', variety: '综艺', anime: '动漫', cartoon: '动画片', doc: '纪录片' };
+        const CAT_ORDER = ['movie', 'tv', 'variety', 'anime', 'cartoon', 'doc'];
+        // 分集型分类（有集号按集聚合/命名）：电视剧/综艺/动漫/动画片/纪录片
+        const EPISODE_CATS = ['tv', 'variety', 'anime', 'cartoon', 'doc'];
+        const isEpisodeCat = (c) => EPISODE_CATS.includes((c || '').toLowerCase());
+        const catLabel = (c) => CAT_LABELS[(c || '').toLowerCase()] || '电影';
+        const mediaCounts = reactive({ movie: 0, tv: 0, variety: 0, anime: 0, cartoon: 0, doc: 0, all: 0 });
         const mediaTotal = ref(0);
         const statsCollapsed = ref(window.innerWidth < 768);  // 移动端统计卡默认收起，给海报墙让位
         const mediaDialogVisible = ref(false);
@@ -330,6 +337,7 @@ const app = createApp({
         const vioMonitorEnabled = ref(true);
         const vioMonitorInterval = ref(300);
         const vioMonitorStatus = ref(null);
+        const autoCancelShares = ref(false);   // 总闸：是否允许自动取消任何分享
 
         const loadVioMonitor = async () => {
             try {
@@ -338,8 +346,24 @@ const app = createApp({
                     vioMonitorEnabled.value = !!r.data.enabled;
                     vioMonitorInterval.value = r.data.interval || 300;
                     vioMonitorStatus.value = r.data;
+                    if (typeof r.data.auto_cancel === 'boolean') {
+                        autoCancelShares.value = r.data.auto_cancel;
+                    }
                 }
             } catch (e) { console.error('加载违规监控状态失败', e); }
+        };
+
+        const saveAutoCancel = async () => {
+            try {
+                const r = await (await fetch('/api/cleanup/monitor', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ auto_cancel: autoCancelShares.value })
+                })).json();
+                if (r.success) {
+                    vioMonitorStatus.value = r.data;
+                    ElMessage.success(autoCancelShares.value ? '已允许自动取消分享' : '已禁止自动取消分享');
+                } else { ElMessage.error(r.detail || r.message || '保存失败'); }
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
         };
 
         const saveVioMonitor = async () => {
@@ -369,12 +393,154 @@ const app = createApp({
                     vioMonitorStatus.value = r.data;
                     const v = r.data.violations || 0;
                     const c = (r.data.canceled || []).length;
-                    if (v) ElMessage.warning(`发现 ${v} 条违规分享，已自动取消 ${c} 条`);
-                    else ElMessage.success('没有违规分享');
+                    if (r.data.paused) {
+                        ElMessage.warning(r.data.paused_reason || '已暂停自动取消分享');
+                    } else if (v) {
+                        ElMessage.warning(`发现 ${v} 条违规分享，已自动取消 ${c} 条`);
+                    } else { ElMessage.success('没有违规分享'); }
                     loadMyShares();
                 } else { ElMessage.error(r.detail || r.message || '扫描失败'); }
             } catch (e) { ElMessage.error('扫描失败: ' + e.message); }
             finally { loading.value = false; }
+        };
+
+        // ---------- 盘搜自动监控 ----------
+        const pansouCfg = reactive({
+            enabled: false, api_base: 'http://localhost:8888',
+            auth_user: '', auth_pass: '',
+            interval: 600, limit: 10, min_year: 0, max_year: 0,
+            version_strategy: 'highest_quality'
+        });
+        const pansouStatus = ref(null);
+        const pansouResults = ref([]);
+        const pansouBusy = ref(false);
+        const pansouDryRun = ref(true);
+        const pansouKeywordsText = ref('');
+        const pansouBlacklistText = ref('');
+        const pansouWhitelistText = ref('');
+        const pansouFormatsText = ref('');
+
+        const pansouStrategyHint = computed(() => {
+            const m = {
+                highest_quality: '同一集只留画质最高的一版，更优的会替换旧版本（旧文件保留不删）',
+                lowest_size: '同一集只留体积最小的一版，更优的会替换旧版本（旧文件保留不删）',
+                keep_both: '同一集最多留两版（最优 + 次优），第三版会被替换掉'
+            };
+            return m[pansouCfg.version_strategy] || '';
+        });
+
+        const pansouStatusType = (s) => {
+            const m = { '新增': 'success', '替换': 'warning', '跳过': 'info', '预演': 'info', '失败': 'danger' };
+            return m[s] || 'info';
+        };
+
+        const splitList = (t) => (t || '').split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+
+        const loadPansouCfg = async () => {
+            try {
+                const r = await (await fetch('/api/pansou/config')).json();
+                if (r.success && r.data) {
+                    const d = r.data;
+                    pansouCfg.enabled = !!d.enabled;
+                    if (d.api_base) pansouCfg.api_base = d.api_base;
+                    pansouCfg.auth_user = d.auth_user || '';
+                    pansouCfg.auth_pass = d.auth_pass || '';
+                    pansouCfg.interval = d.interval || 600;
+                    pansouCfg.limit = d.limit || 10;
+                    pansouCfg.min_year = d.min_year || 0;
+                    pansouCfg.max_year = d.max_year || 0;
+                    pansouCfg.version_strategy = d.version_strategy || 'highest_quality';
+                    pansouKeywordsText.value = (d.keywords || []).join('\n');
+                    pansouBlacklistText.value = (d.name_blacklist || []).join(',');
+                    pansouWhitelistText.value = (d.name_whitelist || []).join(',');
+                    pansouFormatsText.value = (d.formats || []).join(',');
+                    pansouStatus.value = d;
+                    if (Array.isArray(d.last_results)) pansouResults.value = d.last_results;
+                }
+            } catch (e) { console.error('加载盘搜配置失败', e); }
+        };
+
+        const savePansouCfg = async () => {
+            try {
+                const r = await (await fetch('/api/pansou/config', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        enabled: pansouCfg.enabled,
+                        api_base: pansouCfg.api_base,
+                        auth_user: pansouCfg.auth_user,
+                        auth_pass: pansouCfg.auth_pass,
+                        interval: pansouCfg.interval,
+                        limit: pansouCfg.limit,
+                        min_year: pansouCfg.min_year || 0,
+                        max_year: pansouCfg.max_year || 0,
+                        keywords: splitList(pansouKeywordsText.value),
+                        name_blacklist: splitList(pansouBlacklistText.value),
+                        name_whitelist: splitList(pansouWhitelistText.value),
+                        formats: splitList(pansouFormatsText.value),
+                        version_strategy: pansouCfg.version_strategy
+                    })
+                })).json();
+                if (r.success) {
+                    pansouStatus.value = r.data;
+                    ElMessage.success('盘搜监控配置已保存');
+                } else { ElMessage.error(r.detail || r.message || '保存失败'); }
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+        };
+
+        const scanPansouNow = async () => {
+            pansouBusy.value = true;
+            try {
+                const r = await (await fetch('/api/pansou/scan', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ dry_run: pansouDryRun.value })
+                })).json();
+                if (r.success && r.data) {
+                    pansouResults.value = r.data.results || [];
+                    const t = r.data.total || 0, a = r.data.added || 0;
+                    if (pansouDryRun.value) ElMessage.success(`预演完成：候选 ${t} 条`);
+                    else ElMessage.success(`扫描完成：候选 ${t} 条，入库 ${a} 个`);
+                    await loadPansouCfg();
+                } else { ElMessage.error(r.detail || r.message || '扫描失败'); }
+            } catch (e) { ElMessage.error('扫描失败: ' + e.message); }
+            finally { pansouBusy.value = false; }
+        };
+
+        const testPansouConn = async () => {
+            pansouBusy.value = true;
+            try {
+                const r = await (await fetch('/api/pansou/test', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        api_base: pansouCfg.api_base,
+                        auth_user: pansouCfg.auth_user,
+                        auth_pass: pansouCfg.auth_pass
+                    })
+                })).json();
+                if (r.success && r.data) {
+                    const d = r.data;
+                    if (d.count > 0) {
+                        ElMessage.success(`连接正常：${d.api_base} 搜到 ${d.count} 条`);
+                    } else if (d.error) {
+                        ElMessage.error(`连接失败：${d.error}`);
+                    } else {
+                        ElMessage.warning(`连接成功但没搜到结果（关键词「${d.keyword}」）`);
+                    }
+                } else { ElMessage.error(r.detail || r.message || '测试失败'); }
+            } catch (e) { ElMessage.error('测试失败: ' + e.message); }
+            finally { pansouBusy.value = false; }
+        };
+
+        const loadPansouResults = async () => {
+            pansouBusy.value = true;
+            try {
+                const r = await (await fetch('/api/pansou/results')).json();
+                if (r.success && r.data) {
+                    pansouResults.value = r.data.results || [];
+                    if (r.data.status) pansouStatus.value = r.data.status;
+                    if (!pansouResults.value.length) ElMessage.info('还没有扫描结果');
+                } else { ElMessage.error(r.detail || r.message || '加载失败'); }
+            } catch (e) { ElMessage.error('加载失败: ' + e.message); }
+            finally { pansouBusy.value = false; }
         };
 
         // ================= 方法 =================
@@ -770,8 +936,9 @@ const app = createApp({
                 const r = await (await fetch(`/api/media/list?${params}`)).json();
                 if (r.success) {
                     mediaItems.value = r.data.items;
-                    mediaCounts.movie = r.data.movie;
-                    mediaCounts.tv = r.data.tv;
+                    const c = r.data.counts || {};
+                    for (const k of CAT_ORDER) mediaCounts[k] = c[k] || 0;
+                    mediaCounts.all = c.all || r.data.total || 0;
                     mediaTotal.value = r.data.total;
                 }
             } catch (e) { console.error(e); }
@@ -788,8 +955,9 @@ const app = createApp({
             const groups = [];
             const map = new Map();
             for (const m of mediaItems.value || []) {
-                const isTv = m.category === 'tv';
-                const gkey = (isTv ? 'tv-' : 'mv-') + (m.tmdb_id || ('name:' + (m.name || '') + (m.year ? '|' + m.year : '')));
+                // 分集型分类（电视剧/综艺/动漫/动画片/纪录片）按集聚合；电影按多源聚合
+                const isTv = isEpisodeCat(m.category);
+                const gkey = (isTv ? 'ep-' : 'mv-') + (m.tmdb_id || ('name:' + (m.name || '') + (m.year ? '|' + m.year : '')));
                 let g = map.get(gkey);
                 if (!g) {
                     g = { key: gkey, isTv, representative: m, episodes: [] };
@@ -863,7 +1031,7 @@ const app = createApp({
                 loading.value = true;
                 const r = await (await fetch(`/api/media/${m.id}/identify`, { method: 'POST' })).json();
                 if (r.success) {
-                    ElMessage.success(`已识别：${r.data.new}（${r.data.category === 'tv' ? '剧集' : '电影'}）`);
+                    ElMessage.success(`已识别：${r.data.new}（${catLabel(r.data.category)}）`);
                     mediaDialogVisible.value = false;
                     loadMedia();
                 } else ElMessage.error('识别失败');
@@ -934,6 +1102,22 @@ const app = createApp({
                     loadMedia(); loadStats();
                 }
             } catch (e) { if (e !== 'cancel') ElMessage.error('批量刮削失败: ' + e.message); }
+            finally { loading.value = false; }
+        };
+
+        // 重新按 TMDB genre 判定六分类（老数据只有电影/剧集两分类时用）
+        const reclassifyMedia = async () => {
+            try {
+                await ElMessageBox.confirm('按 TMDB 类型重新判定媒体库分类（电影/电视剧/综艺/动漫/动画片/纪录片）？会逐条请求 TMDB，较慢。', '重新分类', { type: 'info' });
+                loading.value = true;
+                const r = await (await fetch('/api/media/scrape-all', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ limit: 200, reclassify: true })
+                })).json();
+                if (r.success) {
+                    ElMessage.success(`重新分类完成：成功 ${r.data.ok}，未命中 ${r.data.fail}`);
+                    loadMedia(); loadStats();
+                }
+            } catch (e) { if (e !== 'cancel') ElMessage.error('重新分类失败: ' + e.message); }
             finally { loading.value = false; }
         };
 
@@ -1361,6 +1545,7 @@ const app = createApp({
             if (authStatus.logged_in) await loadDirectoryTree();
             if (authStatus.logged_in) loadMyShares();
             await loadVioMonitor();
+            await loadPansouCfg();
             cfgLoaded.value = true;   // 配置回填完成，放开 watch 自动持久化
             syncSidebarClass();
             setInterval(loadStats, 10000);
@@ -1381,6 +1566,7 @@ const app = createApp({
             strmFiles, strmMode, strmModeEdit, externalBaseUrl, strmUploadCidText,
             mediaItems, mediaCategory, mediaKeyword, mediaCounts, mediaTotal,
             groupedMedia,
+            CAT_LABELS, CAT_ORDER, catLabel, isEpisodeCat,
             mediaDialogVisible, selectedMedia,
             davServer, davConns, davForm, davBrowseVisible, browseConn, browsePath, browseItems, browseLoading,
             aiCfg, aiModels, aiCandidates, aiSelection, aiResults, aiStatusFilter,
@@ -1395,7 +1581,7 @@ const app = createApp({
             playLink, playLinkByName, openPlayer, closePlayer,
             playerVisible, playerUrl, playerTitle,
             loadMedia, scanMedia, showMediaDetail, showMediaGroup, playMedia, removeMedia, aiRenameOne,
-            scrapeMediaOne, scrapeAllMedia, loadTmdbCfg, saveTmdbCfg, testTmdb,
+            scrapeMediaOne, scrapeAllMedia, reclassifyMedia, loadTmdbCfg, saveTmdbCfg, testTmdb,
             saveDavServer, saveDavEnabled, addDavConn, removeDavConn, testDavConn, browseDavConn, browseDavPath, parentPath, joinDavPath, downloadDavFile,
             saveAiCfg, loadAiModels, testAi, loadAiCandidates, runAiRename, openAiTab, openTransCfg,
             getStatusType, getStatusText, getAuditType, getAuditText,
@@ -1407,6 +1593,12 @@ const app = createApp({
             cleanupDryRun, cleanupExpiredToo, cleanupResult, myShares, runCleanup, loadMyShares,
             vioMonitorEnabled, vioMonitorInterval, vioMonitorStatus,
             loadVioMonitor, saveVioMonitor, scanViolationsNow,
+            autoCancelShares, saveAutoCancel,
+            // 盘搜监控
+            pansouCfg, pansouStatus, pansouResults, pansouBusy, pansouDryRun,
+            pansouKeywordsText, pansouBlacklistText, pansouWhitelistText, pansouFormatsText,
+            pansouStrategyHint, pansouStatusType,
+            loadPansouCfg, savePansouCfg, scanPansouNow, loadPansouResults, testPansouConn,
             stateText, stateTagType, shareTagType, shareTagText,
         };
     }

@@ -505,6 +505,15 @@ body.sidebar-collapsed .app-sidebar .sb-rail .el-icon { transform: rotate(180deg
 .list-toolbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .filter-select { width: 160px; }
 
+/* 六分类筛选：7 个按钮，桌面端可换行；移动端横向滚动不撑破布局 */
+.cat-filter { display: flex; flex-wrap: wrap; }
+.cat-filter .el-radio-button__inner { padding: 7px 12px; }
+@media (max-width: 768px) {
+    .cat-filter { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+    .cat-filter::-webkit-scrollbar { display: none; }
+    .cat-filter .el-radio-button__inner { padding: 6px 10px; font-size: 12px; white-space: nowrap; }
+}
+
 .links-table {
     border-radius: var(--radius-sm); overflow: hidden;
     --el-table-bg-color: transparent;
@@ -787,6 +796,10 @@ html.dark {
 }
 .poster-art.cat-movie { background: #262626; }
 .poster-art.cat-tv { background: #525252; }
+.poster-art.cat-variety { background: #3f3d56; }
+.poster-art.cat-anime { background: #2f4858; }
+.poster-art.cat-cartoon { background: #46523f; }
+.poster-art.cat-doc { background: #4a4040; }
 .poster-art.large { width: 120px; height: 180px; flex-shrink: 0; border-radius: 14px; }
 
 .poster-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
@@ -879,6 +892,23 @@ html.dark {
 .cfg-save-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .cfg-save-bar .cfg-hint { color: var(--primary); font-weight: 600; margin: 0; }
 .cfg-row .el-switch { justify-content: flex-start; }
+
+/* 盘搜监控：最近扫描结果行 */
+.ps-row {
+    display: flex; flex-direction: column; gap: 3px;
+    padding: 8px 0;
+    border-bottom: 1px solid var(--border);
+}
+.ps-row:last-child { border-bottom: none; }
+.ps-row-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.ps-title {
+    flex: 1; min-width: 0; font-size: 13px; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ps-detail {
+    font-size: 11px; color: var(--text-secondary); line-height: 1.5;
+    word-break: break-word;
+}
 
 /* 115 目录浏览选择器对话框 */
 .dir-picker .dp-current {

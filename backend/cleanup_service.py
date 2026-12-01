@@ -27,8 +27,28 @@ CLEAN_HAVE_VIO_FILE = True
 # 整理模块产出的分享（notes 以此开头）不因 have_vio_file 被自动取消——
 # 实测这类分享的 have_vio_file 会偶发置 1，但内容本身正常，取消了会连播放一起挂。
 PROTECTED_NOTES_PREFIX = "整理分享自动生成"
+# 保护范围：整理产出的分享 + 任何仍在库里登记着、且对应文件还在自己网盘里的分享。
+# 后者很重要——之前自动取消把「自己的分享」干掉后，播放链路虽然有兜底但会多绕一层；
+# 更关键的是有些记录 notes 为空（如单文件转存产生的 my_share_code），不在前缀白名单里，
+# 会被误判为违规而取消掉（实测 2026-11-30 取消了 swlflzr3nzj / swlfyra3nzj）。
+PROTECT_SHARES_WITH_LIVE_FILES = True
+# 保护范围再放宽一档：只要库里还有记录指向这个 my_share_code，就视为「在用」，
+# 不自动取消。取消 = 播放立刻断链，而自动清理判定的 have_vio_file 本身就有误报。
+PROTECT_REGISTERED_SHARES = True
 # 防风控：每条取消之间的间隔（秒）
 CANCEL_INTERVAL = float(__import__("os").getenv("CLEANUP_CANCEL_INTERVAL", "2"))
+
+
+def _auto_cancel_gate():
+    """自动取消分享的总闸。返回 (是否允许, 不允许的原因)。
+
+    延迟导入 task_service 以避免循环导入（task_service 只在函数内 import cleanup_service）。
+    总闸规则见 task_service._auto_cancel_allowed：
+      - 用户在设置里显式关掉「自动取消分享」→ 一律不取消
+      - 115 返回 4200040「你已被限制分享」→ 熔断期内一律不取消
+    """
+    from task_service import _auto_cancel_allowed
+    return _auto_cancel_allowed()
 
 
 def _is_violation(s: Dict[str, Any], target_states: set, include_vio_file: bool,
@@ -46,12 +66,29 @@ def _is_violation(s: Dict[str, Any], target_states: set, include_vio_file: bool,
 
 
 def _protected_share_codes() -> set:
-    """整理产出的分享码白名单——这些分享不参与 have_vio_file 取消。"""
+    """保护白名单——这些分享不参与 have_vio_file 取消。
+
+    含三类：
+      ① notes 以「整理分享自动生成」开头的整理产出分享；
+      ② 库里登记过、且对应文件仍在自己网盘里的分享（saved_file_id 非空）；
+      ③ 库里登记过的所有 my_share_code（只要还在用就不自动取消）。
+    """
     try:
-        return ShareLinkModel.get_share_codes_by_notes_prefix(PROTECTED_NOTES_PREFIX)
+        codes = set(ShareLinkModel.get_share_codes_by_notes_prefix(PROTECTED_NOTES_PREFIX))
     except Exception:
         logger.warning("读取保护白名单失败", exc_info=True)
-        return set()
+        codes = set()
+    if PROTECT_SHARES_WITH_LIVE_FILES:
+        try:
+            codes |= ShareLinkModel.get_share_codes_with_saved_file()
+        except Exception:
+            logger.warning("读取存活文件白名单失败", exc_info=True)
+    if PROTECT_REGISTERED_SHARES:
+        try:
+            codes |= ShareLinkModel.get_all_registered_share_codes()
+        except Exception:
+            logger.warning("读取在用分享白名单失败", exc_info=True)
+    return codes
 
 
 def scan_shares(client: P115Client, target_states: Optional[set] = None,
@@ -170,6 +207,20 @@ async def cleanup_violations(task_id: int, client: Optional[P115Client],
         return
 
     success, fail = 0, 0
+    # 自动取消总闸：用户手动关掉、或 115 限制分享（4200040）期间一律停手，
+    # 只把待清理清单给用户看，不真去 cancel。
+    allowed, blocked_reason = _auto_cancel_gate()
+    if not allowed:
+        TaskModel.update(task_id, status="completed", progress=len(targets),
+                         message=f"已暂停取消分享（{blocked_reason}）："
+                                 f"共 {len(targets)} 条待清理，未实际执行",
+                         result=_json({"dry_run": False, "canceled": [],
+                                       "paused": True, "paused_reason": blocked_reason,
+                                       "to_cancel": preview,
+                                       "state_counts": scan["state_counts"],
+                                       "vio_file_count": scan["vio_file_count"]}))
+        return
+
     for idx, s in enumerate(targets):
         code = s.get("share_code")
         title = s.get("share_title")
@@ -218,6 +269,7 @@ _monitor_state = {
     "last_canceled": [],
     "running": False,
     "error": "",
+    "paused_reason": "",      # 自动取消被暂停的原因（总闸拦截时写入）
 }
 
 DEFAULT_INTERVAL = 300
@@ -233,7 +285,7 @@ def _load_monitor_state():
         data = json.loads(raw)
         if isinstance(data, dict):
             for k in ("last_scan", "last_total", "last_violations",
-                      "canceled_total", "last_canceled"):
+                      "canceled_total", "last_canceled", "paused_reason"):
                 if k in data:
                     _monitor_state[k] = data[k]
     except Exception:
@@ -246,7 +298,7 @@ def _save_monitor_state():
         SettingsModel.set(_MONITOR_STATE_KEY, json.dumps(
             {k: _monitor_state[k] for k in
              ("last_scan", "last_total", "last_violations",
-              "canceled_total", "last_canceled")},
+              "canceled_total", "last_canceled", "paused_reason")},
             ensure_ascii=False))
     except Exception:
         logger.warning("保存违规监控状态失败", exc_info=True)
@@ -279,7 +331,15 @@ def set_monitor_config(enabled: Optional[bool] = None, interval: Optional[int] =
 
 def monitor_status() -> Dict[str, Any]:
     cfg = monitor_config()
-    return {**_monitor_state, "enabled": cfg["enabled"], "interval": cfg["interval"]}
+    # 自动取消总闸状态：显式设置优先，其次跟随 115 限制熔断
+    raw = (SettingsModel.get("auto_cancel_shares") or "").strip().lower()
+    auto_cancel_on = raw in ("1", "true", "yes", "on")
+    auto_cancel_off = raw in ("0", "false", "no", "off")
+    allowed, reason = _auto_cancel_gate()
+    return {**_monitor_state, "enabled": cfg["enabled"], "interval": cfg["interval"],
+            "auto_cancel": auto_cancel_on if auto_cancel_off else allowed,
+            "auto_cancel_explicit": auto_cancel_on or auto_cancel_off,
+            "auto_cancel_reason": reason}
 
 
 async def run_violation_scan(client: Optional[P115Client] = None,
@@ -307,8 +367,14 @@ async def run_violation_scan(client: Optional[P115Client] = None,
     targets = scan["violations"]
     canceled: List[Dict[str, Any]] = []
     failed: List[Dict[str, Any]] = []
+    paused_reason = ""
 
-    if should_cancel and targets:
+    # 自动取消总闸：限制期或用户关掉时，只扫描报告，不真取消
+    allowed, blocked_reason = _auto_cancel_gate()
+    if not allowed:
+        paused_reason = blocked_reason
+        logger.warning("[违规监控] 已暂停自动取消分享：%s", blocked_reason)
+    elif should_cancel and targets:
         for idx, s in enumerate(targets):
             code = s.get("share_code")
             title = s.get("share_title")
@@ -334,6 +400,7 @@ async def run_violation_scan(client: Optional[P115Client] = None,
         "last_canceled": canceled[-20:],
         "running": False,
         "error": "",
+        "paused_reason": paused_reason,
     })
     _save_monitor_state()
     return {
@@ -353,7 +420,9 @@ async def run_violation_scan(client: Optional[P115Client] = None,
         } for s in (scan.get("protected_skipped") or [])],
         "canceled": canceled,
         "failed": failed,
-        "auto_canceled": should_cancel,
+        "auto_canceled": should_cancel and not paused_reason,
+        "paused": bool(paused_reason),
+        "paused_reason": paused_reason,
         "state_counts": scan["state_counts"],
     }
 
