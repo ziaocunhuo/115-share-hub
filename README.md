@@ -63,10 +63,74 @@ python backend/main.py            # 默认 0.0.0.0:8080，可用 APP_PORT 覆盖
 
 ---
 
+## Docker 部署
+
+仓库自带 `Dockerfile` 与 `docker-compose.yml`，基础镜像 `python:3.12-slim`。
+
+### 方式一：docker compose（推荐）
+
+```bash
+# 1. 准备持久化目录（SQLite / Cookie / STRM / uploads / 日志都写在这里）
+mkdir -p backend/data
+
+# 2. 构建并后台启动
+docker compose up -d --build
+
+# 3. 看状态与日志
+docker compose ps
+docker compose logs -f --tail=100
+```
+
+访问 `http://<宿主机IP>:8080`，扫码登录即可。
+`restart: unless-stopped` 保证崩溃或重启宿主机后自动拉起。
+
+### 方式二：docker run
+
+```bash
+docker build -t 115-share-hub:latest .
+
+docker run -d --name 115-share-hub \
+  --restart unless-stopped \
+  -p 8080:8080 \
+  -e TZ=Asia/Shanghai \
+  -e CLEANUP_AFTER_SHARE=false \
+  -v "$(pwd)/backend/data:/app/backend/data" \
+  115-share-hub:latest
+```
+
+### 升级 / 备份 / 常见问题
+
+```bash
+# 升级：拉新代码后重建镜像（data 卷不动，数据不丢）
+git pull && docker compose up -d --build
+
+# 备份：只需拷 data 目录（含 SQLite 与 Cookie）
+tar czf 115-backup-$(date +%F).tar.gz backend/data
+
+# 查看健康状态（镜像内置 HEALTHCHECK，探活 /api/drama/list）
+docker inspect --format '{{.State.Health.Status}}' 115-share-hub
+```
+
+| 问题 | 原因与处理 |
+|---|---|
+| 播放历史时间差 8 小时 | 镜像已装 `tzdata` 并设 `TZ=Asia/Shanghai`；若自建镜像未装，`datetime('now','localtime')` 会退回 UTC |
+| 启动报数据库只读 / Permission denied | 宿主 `backend/data` 属主不是容器用户。`sudo chown -R 1000:1000 backend/data`，或去掉 compose 里注释掉的 `user:` 行 |
+| 扫码登录后重启又掉登录 | `backend/data` 没挂 volume，容器重建即丢 `115_cookies.txt` |
+| 盘搜连不上 | 容器内的 `localhost:8888` 是容器自己。把盘搜地址改成 `http://<宿主机局域网IP>:8888` 或 `http://host.docker.internal:8888` |
+| 外网访问播放地址不对 | 侧栏「外部访问地址」填公网域名，STRM 里的播放链接才会用该地址 |
+| 需要 IPv6 / 端口冲突 | 改 compose 的 `ports` 左侧，如 `"18080:8080"` |
+
+> 容器内**不要**改代码，改动会在重建时丢失。所有可调项都在界面侧栏（存 SQLite），需要改代码请改宿主机源码后重建镜像。
+
+---
+
 ## 目录结构
 
 ```
 115-share-hub/
+├── Dockerfile                      # python:3.12-slim + tzdata，内置 healthcheck
+├── docker-compose.yml              # 一键部署，只挂 backend/data
+├── .dockerignore
 ├── backend/
 │   ├── main.py                     # FastAPI 入口：全部路由 + 后台任务调度
 │   ├── config.py                   # 基础配置（环境变量）

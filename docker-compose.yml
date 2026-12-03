@@ -1,0 +1,23 @@
+services:
+  115-share-hub:
+    build: .
+    image: 115-share-hub:latest
+    container_name: 115-share-hub
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      TZ: Asia/Shanghai
+      APP_PORT: "8080"
+      # 分享后是否删源。保持 false：删源会让 pickcode 失效，
+      # 115 按指纹永久记「已接收」，重存撞 4200045 就播不了。
+      CLEANUP_AFTER_SHARE: "false"
+      # AUDIT_CHECK_INTERVAL: "30"
+      # SHARE_PASSWORD: ""      # 留空 = 每条分享随机 4 位提取码
+      # MAX_CONCURRENT_TASKS: "5"
+    volumes:
+      # 只挂 data：SQLite、115 Cookie、STRM 文件、uploads、运行日志都在这里
+      - ./backend/data:/app/backend/data
+    # 用非 root 运行更安全；首次启动前需确保宿主机 data 目录可写：
+    #   mkdir -p backend/data && sudo chown -R 1000:1000 backend/data
+    # user: "1000:1000"

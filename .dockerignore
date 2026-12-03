@@ -1,0 +1,16 @@
+.git
+.gitignore
+*.md
+backend/data
+backend/.venv
+backend/__pycache__
+backend/**/__pycache__
+**/*.py[cod]
+push_via_api.py
+probe_*.py
+probe_cookie.txt
+qr_resp.json
+login_qrcode.png
+*.log
+.env
+*.lnk
