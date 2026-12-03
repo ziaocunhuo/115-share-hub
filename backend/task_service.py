@@ -21,7 +21,7 @@ from config import STRM_DIR, AUDIT_CHECK_INTERVAL, CLEANUP_AFTER_SHARE, SHARE_PA
 from database import ShareLinkModel, TaskModel, SettingsModel, MediaModel, file_fingerprint
 from p115_client import P115Client
 import p115_client
-from ai_service import regex_parse
+from ai_service import regex_parse, pick_work_dir as ai_service_pick_work_dir
 import library_service
 import category_rules
 import pansou_service
@@ -53,6 +53,9 @@ PANSOU_KEYWORD_INTERVAL = float(os.getenv("PANSOU_KEYWORD_INTERVAL", "0.6"))
 PANSOU_SHARE_INTERVAL = float(os.getenv("PANSOU_SHARE_INTERVAL", "3"))
 # 分享内容递归探查的最大层级
 PANSOU_MAX_DEPTH = 3
+# 单次探查最多收多少个视频文件。年番（凡人修仙传 202 集）与长番（柯南 1000+）
+# 都远超单页 115 条，上限给小了会把后面的集直接截掉。
+PANSOU_MAX_PROBE_FILES = int(os.getenv("PANSOU_MAX_PROBE_FILES", "1500"))
 # 盘搜自动监控写入 share_links 的 notes 前缀（用于跨轮去重标记）
 PANSOU_NOTES_PREFIX = "盘搜自动监控"
 
@@ -234,7 +237,18 @@ class TaskService:
         if v in ("0", "false", "no", "off"):
             return False
         return CLEANUP_AFTER_SHARE
-    
+
+    @staticmethod
+    def _own_share_transfer() -> bool:
+        """设置项「用自己的分享（转存）」：开=转存到自己的盘再生成分享；
+        关（默认）=不转存，直接把原分享链接生成 STRM 入库。
+
+        关闭时播放走 play_service 的 source_share 通道（share/downurl 直取），
+        因此完全不碰 receive 接口，也就不会撞 errno 4200041/4200045。
+        """
+        v = (SettingsModel.get("own_share_transfer") or "").strip().lower()
+        return v in ("1", "true", "yes", "on")
+
     async def process_share_links(self, task_id: int, links: List[Dict[str, str]],
                                   target_cid: Optional[str] = None,
                                   library_cid: Optional[str] = None,
@@ -268,7 +282,8 @@ class TaskService:
                 # 1. 获取分享信息
                 try:
                     logger.info(f"Processing link: share_code={share_code}, receive_code={receive_code}")
-                    share_info = self.client.get_share_info(share_code, receive_code)
+                    share_info = await asyncio.to_thread(
+                        self.client.get_share_info, share_code, receive_code)
                     logger.info(f"get_share_info response: {share_info}")
                     if not share_info.get("state"):
                         error_msg = share_info.get("message", "获取分享信息失败")
@@ -366,12 +381,14 @@ class TaskService:
                 # 注意：before 快照必须在 save_share_files 之前拍，否则快转存/小文件落盘
                 # 早于快照，after 与 before 无差异会 Resolved 0。
                 search_cid = target_cid or "0"
-                before_ids = self._top_ids(search_cid)
+                before_ids = await asyncio.to_thread(self._top_ids, search_cid)
 
                 # 3. 转存文件 - 使用fid字段，支持指定目标目录
                 file_ids = [str(f.get("fid")) for f in files]
                 logger.info(f"Saving files with file_ids: {file_ids}, target_cid: {target_cid}")
-                save_result = self.client.save_share_files(share_code, receive_code, file_ids, target_cid=search_cid)
+                save_result = await asyncio.to_thread(
+                    self.client.save_share_files,
+                    share_code, receive_code, file_ids, target_cid=search_cid)
                 logger.info(f"save_share_files response: {save_result}")
 
                 # 检查是否成功或文件已存在
@@ -388,7 +405,8 @@ class TaskService:
                         continue
 
                 time.sleep(2)  # 等待转存落盘（大文件较慢）
-                videos = self._resolve_saved_videos(search_cid, before_ids)
+                videos = await asyncio.to_thread(
+                    self._resolve_saved_videos, search_cid, before_ids)
                 logger.info(f"Resolved {len(videos)} saved video(s) for link {share_code}")
 
                 if not videos:
@@ -432,7 +450,9 @@ class TaskService:
                             except Exception:
                                 logger.exception(f"识别失败（回退未分类）: {v_name}")
                                 info = None
-                            org = await self._organize_into_library(v_fid, v_name, info, library_cid)
+                            org = await asyncio.to_thread(
+                                self._organize_into_library,
+                                v_fid, v_name, info, library_cid)
                             standard_name = org.get("standard_name") or v_name
                             media_info = org.get("info")
                             group_cid = org.get("group_cid")
@@ -441,7 +461,7 @@ class TaskService:
 
                         # 取 pickcode（move/rename 不改变 fid；pickcode 是文件属性，与分享无关）
                         pickcode = None
-                        file_info = self.client.get_file_info(v_fid)
+                        file_info = await asyncio.to_thread(self.client.get_file_info, v_fid)
                         if file_info.get("state"):
                             data_list = file_info.get("data", [])
                             if isinstance(data_list, list) and data_list:
@@ -467,11 +487,12 @@ class TaskService:
 
                 # ---- 阶段二：分享 ----
                 if folder_mode:
-                    link_ok = await self._share_groups(items, library_cid)
+                    link_ok = await asyncio.to_thread(
+                        self._share_groups, items, library_cid)
                 else:
                     link_ok = 0
                     for it in items:
-                        if self._share_one(it):
+                        if await asyncio.to_thread(self._share_one, it):
                             link_ok += 1
                         await asyncio.sleep(SHARE_LINK_INTERVAL)
 
@@ -482,12 +503,12 @@ class TaskService:
 
                 # 清理 A 目录残留：转存产生的子文件夹（视频已移到 B，剩空壳/字幕残留）
                 if self._cleanup_after_share():
-                    after_ids = self._top_ids(search_cid)
+                    after_ids = await asyncio.to_thread(self._top_ids, search_cid)
                     leftovers = [nid for nid in set(after_ids) - set(before_ids)
                                  if ("cid" in after_ids[nid] and "fid" not in after_ids[nid])]
                     if leftovers:
                         logger.info(f"清理 A 残留目录: {leftovers}")
-                        self.client.delete_files(leftovers)
+                        await asyncio.to_thread(self.client.delete_files, leftovers)
 
             except Exception as e:
                 print(f"[ERROR] 处理链接异常: {str(e)}, link_info={link_info}")
@@ -586,12 +607,15 @@ class TaskService:
                 logger.warning("预审探测分享 %s 未取消：%s", sc, why)
         return status
 
-    async def _share_groups(self, items: List[Dict[str, Any]], library_cid: str) -> int:
+    def _share_groups(self, items: List[Dict[str, Any]], library_cid: str) -> int:
         """按作品目录分组整目录分享：预审剔除违规集 → 干净目录一次分享 → 审核 → STRM → 删源。
 
         同一作品目录（group_cid）的多集共用同一个 my_share_code，只产生一条 115 分享。
         目录分享审核 failed（预审漏判）时降级为逐文件分享，保证不整挂。
         返回成功进入分享流程的集数。
+
+        ⚠️ 本函数是**同步阻塞**的（115 请求 + time.sleep 退避），调用方必须
+        用 asyncio.to_thread 执行，不能直接跑在事件循环上。
         """
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         solo: List[Dict[str, Any]] = []
@@ -621,7 +645,7 @@ class TaskService:
                         notes="预审探测违规，已剔除到 违规剔除 目录")
                 else:
                     kept.append(it)
-                await asyncio.sleep(SHARE_LINK_INTERVAL)
+                time.sleep(SHARE_LINK_INTERVAL)
             if not kept:
                 continue
 
@@ -630,7 +654,7 @@ class TaskService:
                 for it in kept:
                     if self._share_one(it):
                         ok += 1
-                    await asyncio.sleep(SHARE_LINK_INTERVAL)
+                    time.sleep(SHARE_LINK_INTERVAL)
                 continue
             sc, rc, link = made
             audit = self._check_audit_status(sc)
@@ -645,7 +669,7 @@ class TaskService:
                 for it in kept:
                     if self._share_one(it):
                         ok += 1
-                    await asyncio.sleep(SHARE_LINK_INTERVAL)
+                    time.sleep(SHARE_LINK_INTERVAL)
                 continue
 
             for it in kept:
@@ -665,12 +689,12 @@ class TaskService:
                         if self.client.delete_files([it["fid"]]).get("state"):
                             logger.info(f"已删源文件: {it['name']}")
                 ok += 1
-                await asyncio.sleep(0.3)
+                time.sleep(0.3)
 
         for it in solo:
             if self._share_one(it):
                 ok += 1
-            await asyncio.sleep(SHARE_LINK_INTERVAL)
+            time.sleep(SHARE_LINK_INTERVAL)
         return ok
 
     def _check_audit_status(self, share_code: str) -> str:
@@ -706,7 +730,9 @@ class TaskService:
     def _generate_strm(self, link_id: int, pickcode: str, file_name: str,
                        media_info: Optional[Dict[str, Any]] = None,
                        version: int = 1, quality: str = "",
-                       file_size: Optional[int] = None):
+                       file_size: Optional[int] = None,
+                       strm_base_name: Optional[str] = None,
+                       force_redirect: bool = False):
         """生成STRM文件。
 
         模式由 settings.strm_mode 控制：
@@ -719,15 +745,21 @@ class TaskService:
         :param version: 同一部作品同集的版本号（4K=2、1080p=1 等）
         :param quality: 画质标签
         :param file_size: 源文件大小（字节）
+        :param strm_base_name: STRM 文件名主干的覆盖值（不转存模式下用标准整理名，
+                               而 URL 里的 file_name 仍保留原始名以便在分享内定位）
+        :param force_redirect: 不转存模式必须为 True —— 没有 pickcode 取不到直链，
+                               只能写 302 播放地址
         """
         try:
-            stem = Path(file_name).stem
+            stem = strm_base_name or Path(file_name).stem
             # 同集多版本时用版本号区分 STRM 文件名：否则第 2 版会覆盖第 1 版的
             # STRM，第 1 版在媒体库里的 strm_path 指向的文件就变成了第 2 版内容。
             ver = int(version or 1)
             strm_file_name = f"{stem}.strm" if ver <= 1 else f"{stem} v{ver}.strm"
             strm_path = STRM_DIR / strm_file_name
-            mode = (SettingsModel.get("strm_mode") or "").strip() or "redirect"
+            mode = "redirect" if force_redirect else (
+                (SettingsModel.get("strm_mode") or "").strip() or "redirect")
+
 
             if mode == "redirect":
                 content = f"{self._external_base()}/play/{link_id}/{quote(file_name)}"
@@ -1146,9 +1178,9 @@ class TaskService:
                     return
                 await asyncio.sleep(5)
 
-    async def _organize_into_library(self, saved_file_id: str, original_name: str,
-                                     info: Optional[Dict[str, Any]],
-                                     library_cid: str) -> Dict[str, Any]:
+    def _organize_into_library(self, saved_file_id: str, original_name: str,
+                               info: Optional[Dict[str, Any]],
+                               library_cid: str) -> Dict[str, Any]:
         """把转存后的文件按刮削结果整理到目录 B。
 
         分类结构：
@@ -1159,6 +1191,8 @@ class TaskService:
         返回 {standard_name, info, file_cid, group_cid}：
           - file_cid: 文件最终所在目录 cid
           - group_cid: 作品根目录 cid（整目录分享目标）；未分类为 None
+
+        ⚠️ 同步阻塞（115 请求 + 休眠），调用方必须用 asyncio.to_thread 执行。
         """
         ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else "mp4"
         file_cid: Optional[str] = None
@@ -1171,14 +1205,14 @@ class TaskService:
                 logger.error(f"建分类目录失败: {top}")
                 return {"standard_name": original_name, "info": info,
                         "file_cid": None, "group_cid": None}
-            await asyncio.sleep(0.3)
+            time.sleep(0.3)
             cur = self._ensure_dir(self.client, cur, library_service._work_folder_name(info))
             if not cur:
                 logger.error(f"建作品目录失败: {library_service._work_folder_name(info)}")
                 return {"standard_name": original_name, "info": info,
                         "file_cid": None, "group_cid": None}
             group_cid = cur  # 作品根目录（电影=最终目录，剧集=Season 父目录）
-            await asyncio.sleep(0.3)
+            time.sleep(0.3)
             if category_rules.use_episode_naming(category, info.get("season"), info.get("episode")):
                 season = int(info.get("season") or 1)
                 cur = self._ensure_dir(self.client, cur, f"Season {season:02d}")
@@ -1186,7 +1220,7 @@ class TaskService:
                     logger.error(f"建季目录失败: Season {season:02d}")
                     return {"standard_name": original_name, "info": info,
                             "file_cid": group_cid, "group_cid": group_cid}
-                await asyncio.sleep(0.3)
+                time.sleep(0.3)
                 standard_name = library_service._episode_file_name(info, ext)
             else:
                 standard_name = library_service._movie_file_name(info, ext)
@@ -1195,19 +1229,37 @@ class TaskService:
             file_cid = self._ensure_dir(self.client, library_cid, "未分类")
             if not file_cid:
                 logger.error("建未分类目录失败")
-            await asyncio.sleep(0.3)
+            time.sleep(0.3)
             standard_name = original_name
 
         try:
             self.client.move_file(file_cid, [saved_file_id])
-            await asyncio.sleep(0.5)
+            time.sleep(0.5)
             if standard_name != original_name:
                 self.client.rename_file(saved_file_id, standard_name)
-                await asyncio.sleep(0.5)
+                time.sleep(0.5)
         except Exception:
             logger.exception(f"整理移动失败: {original_name}")
         return {"standard_name": standard_name, "info": info,
                 "file_cid": file_cid, "group_cid": group_cid}
+
+    @staticmethod
+    def _standard_stem(info: Dict[str, Any], original_name: str) -> str:
+        """不转存模式下的 STRM 文件名主干：按整理命名模板渲染（去掉扩展名）。
+
+        文件本体不在自己网盘里，没法 rename 成标准名，但 STRM 是本地文件，
+        用标准名能让 Emby/Jellyfin 正确识别季集。
+        """
+        try:
+            ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else "mp4"
+            if category_rules.use_episode_naming(
+                    info.get("category"), info.get("season"), info.get("episode")):
+                name = library_service._episode_file_name(info, ext)
+            else:
+                name = library_service._movie_file_name(info, ext)
+            return Path(name).stem or Path(original_name).stem
+        except Exception:
+            return Path(original_name).stem
 
     @staticmethod
     def _add_to_library(link_id: int, file_name: str, strm_path: str,
@@ -1312,7 +1364,10 @@ class TaskService:
                         continue
                     seen_codes.add(my_share_code)
 
-                    audit_status = self._check_audit_status(my_share_code)
+                    # 审核查询是同步 httpx（30 秒超时）：必须进线程，
+                    # 否则一次网络迟滞就把事件循环（含 QQ 长连接）冻住
+                    audit_status = await asyncio.to_thread(
+                        self._check_audit_status, my_share_code)
                     group_rows = ShareLinkModel.get_by_my_share_code(my_share_code)
 
                     if audit_status == "passed":
@@ -1329,13 +1384,16 @@ class TaskService:
                                         self.client, fname, tmdb_cache=audit_tmdb_cache)
                                 except Exception:
                                     logger.exception(f"补识别失败: {fname}")
-                                self._generate_strm(row["id"], pickcode, fname, media_info)
+                                await asyncio.to_thread(
+                                    self._generate_strm,
+                                    row["id"], pickcode, fname, media_info)
 
                             saved_file_id = row.get("saved_file_id")
                             if row.get("status") != "completed":
                                 ShareLinkModel.update(row["id"], status="completed")
                             if saved_file_id and self._cleanup_after_share():
-                                self.client.delete_files([saved_file_id])
+                                await asyncio.to_thread(
+                                    self.client.delete_files, [saved_file_id])
                             ShareLinkModel.update(row["id"], audit_status=audit_status)
 
                     elif audit_status == "failed":
@@ -1343,11 +1401,13 @@ class TaskService:
                         logger.warning(f"监控发现分享审核未通过，自动取消分享: {my_share_code}")
                         allowed, why = _auto_cancel_allowed()
                         if allowed:
-                            self.client.cancel_share(my_share_code)
+                            await asyncio.to_thread(
+                                self.client.cancel_share, my_share_code)
                             for row in group_rows:
                                 saved_file_id = row.get("saved_file_id")
                                 if saved_file_id and self._cleanup_after_share():
-                                    self.client.delete_files([saved_file_id])
+                                    await asyncio.to_thread(
+                                        self.client.delete_files, [saved_file_id])
                                 ShareLinkModel.update(
                                     row["id"], audit_status="failed", status="canceled",
                                     notes="审核未通过，已自动取消分享")
@@ -1372,6 +1432,18 @@ class TaskService:
         asyncio.create_task(self.monitor_violations())
         asyncio.create_task(self.monitor_strm_sync())
         asyncio.create_task(self.monitor_pansou())
+        asyncio.create_task(self.monitor_drama())
+        asyncio.create_task(self.monitor_strm_probe())
+        asyncio.create_task(self.monitor_cleanup())
+
+    def ensure_monitoring(self):
+        """补启动监控：程序先启动、之后才登录（扫码 / Cookie）时调用。
+
+        否则 start_monitoring 只在 startup_event 里跑过一次，后登录的账号
+        永远不会有盘搜/追剧监控。
+        """
+        if not self.running and self.client:
+            self.start_monitoring()
 
     def stop_monitoring(self):
         """停止监控"""
@@ -1416,68 +1488,135 @@ class TaskService:
 
         115 的分享 snap 接口：顶层 cid="0"，目录条目要拿它的 fid 当子 cid 再探。
         目录/文件判别用 fc（"1"=文件，"0"=目录）——目录条目也带 fs/s，
-        不能用大小判别。深度限 PANSOU_MAX_DEPTH 层，文件数限 max_files。
+        不能用大小判别。深度限 PANSOU_MAX_DEPTH 层，**视频文件数**限 max_files。
+
+        ⚠️ 只收视频文件：整理过的分享根目录常放 season-poster.jpg / background.jpg /
+        nfo 等元信息文件，按「文件数」截断会让 60 个名额全被图片占满，
+        一个视频都探不到 → 误判「识别不出作品」。
+
+        ⚠️ 必须翻页：115 snap 单页固定回 115 条（count 给总数）。191 集的整包
+        分享此前只探到前 115 集，用户「集数不对」的根因之一就在这里。
         """
         out: List[Dict[str, Any]] = []
         visited: set = set()
-        # (cid, 该目录名, 深度)
-        stack: List[Tuple[str, str, int]] = [("0", "", 0)]
+        # (cid, 该目录名, 深度, 祖先目录名链（近→远）)
+        stack: List[Tuple[str, str, int, Tuple[str, ...]]] = [("0", "", 0, ())]
         while stack and len(out) < max_files:
-            cid, dir_name, depth = stack.pop()
+            cid, dir_name, depth, ancestors = stack.pop()
             if cid in visited:
                 continue
             visited.add(cid)
-            try:
-                snap = self.client.get_share_info(share_code, receive_code, cid=cid)
-            except Exception as e:
-                logger.info("盘搜探查子目录失败 cid=%s: %s", cid, e)
-                continue
-            if not snap.get("state"):
-                continue
-            for it in (snap.get("data") or {}).get("list") or []:
-                name = it.get("n") or it.get("fn") or ""
-                if not name:
-                    continue
-                fid = str(it.get("fid") or "")
-                fc = str(it.get("fc") or "")
-                is_file = fc == "1" or (fc == "" and "cid" not in it)
-                if is_file:
-                    if not fid:
+            offset = 0
+            while len(out) < max_files:
+                try:
+                    # 同步 httpx 调用：必须放线程，否则整条事件循环（含 QQ 长连接）
+                    # 会被一次 30 秒超时的网络请求卡死
+                    snap = await asyncio.to_thread(
+                        self.client.get_share_info, share_code, receive_code,
+                        cid=cid, offset=offset)
+                except Exception as e:
+                    logger.info("盘搜探查子目录失败 cid=%s offset=%s: %s", cid, offset, e)
+                    break
+                if not snap.get("state"):
+                    break
+                data = snap.get("data") or {}
+                page = data.get("list") or []
+                if not isinstance(page, list) or not page:
+                    break
+                for it in page:
+                    name = it.get("n") or it.get("fn") or ""
+                    if not name:
                         continue
-                    out.append({
-                        "name": name,
-                        "fid": fid,
-                        "size": int(it.get("s") or it.get("fs") or 0),
-                        "parent_name": dir_name,
-                    })
-                    if len(out) >= max_files:
-                        break
-                elif depth < PANSOU_MAX_DEPTH:
-                    sub = it.get("cid") or fid
-                    if sub:
-                        stack.append((str(sub), name, depth + 1))
+                    fid = str(it.get("fid") or "")
+                    fc = str(it.get("fc") or "")
+                    is_file = fc == "1" or (fc == "" and "cid" not in it)
+                    if is_file:
+                        if not fid:
+                            continue
+                        if not library_service._is_video(name):
+                            continue
+                        out.append({
+                            "name": name,
+                            "fid": fid,
+                            "size": int(it.get("s") or it.get("fs") or 0),
+                            "parent_name": dir_name,
+                            # 完整祖先链（含当前目录，近→远）。识别时逐层上爬找片名：
+                            # `非正式会谈/Season 09/[P20]第8期….mp4` 与
+                            # `杀戮都市/GANTZ … REMUX…/S01E01 单集名.mkv` 都必须爬到
+                            # 第二层才能拿到真片名，只看直接父目录会入库成 P20 / Season 09。
+                            "parent_chain": [dir_name] + list(ancestors) if dir_name else list(ancestors),
+                        })
+                        if len(out) >= max_files:
+                            break
+                    elif depth < PANSOU_MAX_DEPTH:
+                        sub = it.get("cid") or fid
+                        if sub:
+                            stack.append((str(sub), name, depth + 1,
+                                          (dir_name, *ancestors) if dir_name else ancestors))
+                total = data.get("count")
+                offset += len(page)
+                # count 缺失时靠「本页不足一页」判结束
+                if isinstance(total, int) and total > 0 and offset >= total:
+                    break
+                if len(page) < 115:
+                    break
+                await asyncio.sleep(0.3)
             if stack:
                 await asyncio.sleep(0.3)
         return out
 
     async def _pansou_identify(self, name: str, parent_name: str, note: str,
-                               cache: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """识别视频所属作品。同一作品只刮削一次，避免重复打 TMDB。"""
-        base = regex_parse(name, fallback_title=parent_name or note)
+                               cache: Dict[str, Any],
+                               parent_chain: Optional[List[str]] = None
+                               ) -> Optional[Dict[str, Any]]:
+        """识别视频所属作品。同一作品只刮削一次，避免重复打 TMDB。
+
+        缓存只按「标题|年份」存 TMDB 刮削结果；季/集号**必须**每次从当前
+        文件名重新解析 —— 否则同一部剧的第 2 集命中第 1 集的缓存，
+        会沿用错误的集号（导致 STRM 文件名和媒体库记录串集）。
+
+        :param parent_chain: 完整父目录链（近→远）。regex 兜底用**第一个能当作品名的
+            目录**，而不是直接用直接父目录 —— 盘搜整包分享普遍带季目录/发布规格目录
+            （`非正式会谈/Season 09/[P20]第8期.mp4`），直接父目录会是 "Season 09"。
+        """
+        work_dir = ai_service_pick_work_dir(parent_chain or ([parent_name] if parent_name else []))
+        fallback = work_dir or parent_name or note
+        base = regex_parse(name, fallback_title=fallback)
         ck = f"{base.get('title') or ''}|{base.get('year') or ''}"
         if ck in cache:
             info = cache[ck]
         else:
             info = None
             try:
-                info = await library_service.identify_file(self.client, name,
-                                                           parent_name or note)
+                info = await library_service.identify_file(self.client, name, fallback)
             except Exception:
                 logger.exception("盘搜识别失败: %s", name)
             cache[ck] = info
         if not info:
             return None
         info = dict(info)
+        # 季/集号以当前文件为准（缓存里的是同作品第一个文件的集号）。
+        # 文件名没显式写季号（只写 `第8期`）时不采纳默认的 S01 ——
+        # 后面用父目录链里的 Season 目录号兜底，否则整包分享所有季都进 S01。
+        if base.get("season") is not None and base.get("season_explicit", True):
+            info["season"] = base.get("season")
+        if base.get("episode") is not None:
+            info["episode"] = base.get("episode")
+        # 父目录链里带季号（`Season 03.5` / `GANTZ 2004 S02 …`）时用目录季号，
+        # 文件名显式写了季号才让它优先。只对分集型作品生效：综艺合集分享里
+        # 常出现「电影/特辑/直播」文件挂在 `Season 09` 目录下，给电影塞季号
+        # 会让它被当成分集内容（实测「开工直播全程回顾」被记成 S09 电影）。
+        if not base.get("season_explicit", True) and str(info.get("category") or "") in (
+                "tv", "variety", "anime", "cartoon", "doc"):
+            for raw in (parent_chain or [parent_name]):
+                sm = re.search(r"(?:^|[\.\s_\-])S(?:eason)?\s*(\d{1,2}(?:\.\d+)?)(?=[\.\s_\-（(]|$)",
+                               raw or "", re.I)
+                if sm:
+                    try:
+                        info["season"] = int(float(sm.group(1)))
+                    except ValueError:
+                        pass
+                    break
         # 画质：文件名+父目录优先；都没有再从盘搜标题里兜底
         quality = library_service._extract_quality(name, parent_name or "")
         if not quality:
@@ -1543,6 +1682,19 @@ class TaskService:
                                   "quality_rank": int(c.get("quality_rank") or 0),
                                   "size": int(c.get("size") or 0), "row": None})
                     best = max(vrows, key=lambda x: (x["quality_rank"], x["size"]))
+                continue
+            # 杜比视界与非 DV 并存：DV 浏览器播不了（偏色），
+            # 库里只有一种时把另一种另存为第二版，网页端播放可自动切换
+            best_is_dv = pansou_service._is_dv_quality(
+                (best.get("row") or {}).get("quality") or "")
+            if (strategy == pansou_service.STRATEGY_HIGHEST and len(vrows) < 2
+                    and pansou_service._is_dv_quality(c.get("quality")) != best_is_dv):
+                ver = max(x["version"] for x in vrows) + 1
+                out.append(("add", c, ver, None))
+                vrows.append({"version": ver, "id": None,
+                              "quality_rank": int(c.get("quality_rank") or 0),
+                              "size": int(c.get("size") or 0), "row": None})
+                best = max(vrows, key=lambda x: (x["quality_rank"], x["size"]))
                 continue
             # 画质最高 / 体积最小：更优才动，否则跳过
             if TaskService._pansou_better(c, best, strategy):
@@ -1613,11 +1765,43 @@ class TaskService:
             logger.exception("记录盘搜跳过失败")
 
     async def process_pansou_share(self, item: Dict[str, Any], cfg: Dict[str, Any],
-                                   dry_run: bool = False) -> Dict[str, Any]:
+                                   dry_run: bool = False,
+                                   ignore_done: bool = False,
+                                   no_transfer: bool = False,
+                                   expect_tmdb_id: str = "",
+                                   expect_title: str = "",
+                                   only_episodes: Optional[set] = None,
+                                   no_replace: bool = False) -> Dict[str, Any]:
         """处理单条盘搜候选：探查 → 识别 → 版本择优 → 转存 → 整理 → 分享 → 入库。
 
         媒体库里没有的视频都会入库（不只是补缺集）；已有的同集走版本比较，
         更优才替换（媒体库记录改指新 STRM，旧文件与旧 STRM 保留不删）。
+
+        :param ignore_done: True 时跳过「该分享已处理过」这道闸。追剧日历用 ——
+                            同一分享后续更新了更新的集也要能再挖一次
+                            （判重交给 _pansou_plan 的媒体库比对）。
+        :param no_transfer: True 时强制走「不转存」分支：只为来源分享生成 STRM，
+                            完全不调 /share/receive。追剧用它 —— 追剧每轮都会
+                            重新检查同一分享，若转存就会在暂存区堆出 (1)(2)…
+                            的整份副本（userfile_repeat=1 自动重命名），实测
+                            单个作品因此积压上百 GB。
+        :param expect_tmdb_id: 只处理识别成该 TMDB 作品的文件，其余整组丢弃。
+                            补缺集用它 —— 盘搜按关键词返回一堆同名/衍生资源
+                            （搜「狂飙」会混进「F1：狂飙飞车」「Mike Tyson The
+                            Knockout」），不过滤就会把无关作品写进媒体库。
+        :param only_episodes: 只入库这些集号（补集调用方点名了集号时用）。
+                            整包分享里的其它集不入库 —— 用户说「补 192、193」
+                            时，不该把同样缺的 198 顺带塞进来。
+        :param expect_title: 目标作品名。单集分享的文件名常不带作品名
+                            （`S01E193.mp4` / `fr.2020.S01E192.mp4`），识别只能
+                            拿到垃圾标题且无 TMDB id，会被 expect_tmdb_id 整组
+                            丢弃。此参数用于「唯一分组 + 盘搜标题含作品名」时
+                            把它认作目标作品。
+        :param no_replace: True 时**只新增、不替换**：已有集即使画质更优也不动。
+                            补缺集用它 —— 计划卡写的是「只新增库里没有的集，
+                            不动已有记录」，但整包分享会把 E39~E124 这些已有集
+                            按画质择优 replace 掉，实测一次补 E198 就把 86 集
+                            全改指到同一个整包分享（该分享失效则 86 集同时断链）。
         """
         share_code = str(item.get("share_code") or "")
         receive_code = item.get("receive_code")
@@ -1633,14 +1817,16 @@ class TaskService:
             out["detail"] = "115 未登录"
             return out
         # 115 接收被限 → 不再尝试转存，避免持续打风控接口
-        blocked = _receive_block_status()
-        if blocked:
-            out["status"] = "跳过"
-            out["detail"] = blocked
-            return out
+        # （不转存模式不调 receive 接口，熔断与它无关，不该被拦）
+        if self._own_share_transfer() and not no_transfer:
+            blocked = _receive_block_status()
+            if blocked:
+                out["status"] = "跳过"
+                out["detail"] = blocked
+                return out
 
-        # 处理过的分享不再重复请求 115
-        if not dry_run:
+        # 处理过的分享不再重复请求 115（追剧侧传 ignore_done=True 跳过这道闸）
+        if not dry_run and not ignore_done:
             done = ShareLinkModel.get_by_source_share(
                 share_code, notes_prefix=PANSOU_NOTES_PREFIX)
             if done:
@@ -1649,8 +1835,10 @@ class TaskService:
                 return out
 
         # 1. 分享是否还有效（盘搜结果里有大量失效分享）
+        #    同步 115 调用统一进线程，避免卡住事件循环
         try:
-            snap = client.get_share_info(share_code, receive_code)
+            snap = await asyncio.to_thread(
+                client.get_share_info, share_code, receive_code)
         except Exception as e:
             out["status"] = "失败"
             out["detail"] = f"分享信息获取失败: {e}"
@@ -1659,17 +1847,22 @@ class TaskService:
             msg = str(snap.get("message") or "分享已失效")
             out["status"] = "跳过"
             out["detail"] = msg[:120]
-            if not dry_run:
+            # 追剧每轮都会重搜同一批失效分享，传 ignore_done 时不记流水，
+            # 否则 share_links 会被「跳过原因」灌满。
+            if not dry_run and not ignore_done:
                 self._pansou_record(url, share_code, receive_code, msg)
             return out
 
         # 2. 递归探查分享内容 → 只留视频
-        files = await self._pansou_probe_files(share_code, receive_code)
+        #    上限按「一整部年番」给足：凡人修仙传 202 集、柯南 1000+ 集很常见，
+        #    60 个名额只够探前 60 集，后面的集永远进不了库（用户报「集数不对」）。
+        files = await self._pansou_probe_files(share_code, receive_code,
+                                               max_files=PANSOU_MAX_PROBE_FILES)
         videos = [f for f in files if library_service._is_video(f["name"])]
         if not videos:
             out["status"] = "跳过"
             out["detail"] = "分享内没有视频文件"
-            if not dry_run:
+            if not dry_run and not ignore_done:
                 self._pansou_record(url, share_code, receive_code, out["detail"])
             return out
 
@@ -1678,7 +1871,8 @@ class TaskService:
         groups: Dict[str, Dict[str, Any]] = {}
         for f in videos:
             info = await self._pansou_identify(f["name"], f.get("parent_name") or "",
-                                                note, cache)
+                                                note, cache,
+                                                parent_chain=f.get("parent_chain"))
             if not info:
                 continue
             cand = {
@@ -1694,9 +1888,80 @@ class TaskService:
         if not groups:
             out["status"] = "跳过"
             out["detail"] = "识别不出作品标题"
-            if not dry_run:
+            if not dry_run and not ignore_done:
                 self._pansou_record(url, share_code, receive_code, out["detail"])
             return out
+
+        # 3.5 只保留识别成目标作品的分组（补缺集调用方传 expect_tmdb_id）
+        if expect_tmdb_id:
+            want = str(expect_tmdb_id).strip()
+            kept = {gk: g for gk, g in groups.items()
+                    if str(g["info"].get("tmdb_id") or "").strip() == want}
+            if not kept and expect_title and len(groups) == 1 and (
+                    expect_title.lower() in note.lower()):
+                # 兜底：单集分享的文件名往往不带作品名（S01E193.mp4 /
+                # fr.2020.S01E192.mp4），识别只能得到垃圾标题、没有 TMDB id。
+                # 盘搜标题里写了目标作品名、且分享里只有一个分组 → 认作目标作品。
+                # 不加这道兜底，含缺集的单集分享会被整组丢弃，补集永远补不到。
+                gk, g = next(iter(groups.items()))
+                g["info"] = dict(g["info"])
+                g["info"]["tmdb_id"] = want
+                g["info"]["title"] = expect_title
+                # 每个候选自带一份 info（入库用的是它，不是分组 info），
+                # 不改就会被写成「凡人修仙传 年番4」「fr」这类垃圾标题
+                for cands in g["eps"].values():
+                    for cand in cands:
+                        cand["info"] = dict(cand["info"])
+                        cand["info"]["tmdb_id"] = want
+                        cand["info"]["title"] = expect_title
+                kept = {gk: g}
+                logger.info("盘搜分享 %s 识别无 TMDB id，按标题「%s」认作目标作品 %s",
+                            share_code, expect_title, want)
+            dropped = [g["info"].get("title") or gk for gk, g in groups.items()
+                       if gk not in kept]
+            if dropped:
+                logger.info("盘搜分享 %s 识别到非目标作品，已丢弃：%s",
+                            share_code, "、".join(str(x) for x in dropped[:5]))
+            if not kept:
+                out["status"] = "跳过"
+                out["detail"] = ("识别结果不是目标作品（"
+                                 + "、".join(str(x) for x in dropped[:3]) + "）")
+                return out
+            groups = kept
+            # 用目标作品的已有行校正分类/海报/年份：单集文件名没有作品类型
+            # 信息，识别常把动漫判成电视剧。同一部作品出现 anime/tv 两种分类
+            # 后，按分类过滤的媒体库 tab 里这几集会凭空消失（实测《凡人修仙传》
+            # E192/E193 就是这样丢的）。
+            ref_rows = MediaModel.list_by_work(tmdb_id=want) or []
+            ref = (next((r for r in ref_rows if r.get("poster_url")),
+                        ref_rows[0]) if ref_rows else None)
+            if ref:
+                for g in groups.values():
+                    infos = [g["info"]] + [c["info"] for cands in g["eps"].values()
+                                           for c in cands]
+                    for inf in infos:
+                        for k in ("category", "year", "poster_url",
+                                  "overview", "rating"):
+                            if ref.get(k) not in (None, "", 0):
+                                inf[k] = ref[k]
+
+        # 3.6 只保留点名要补的集号（用户指定「补 192、193」时，整包里的
+        #     198 等其它缺集不入库，避免擅自扩大范围）
+        if only_episodes:
+            only = {int(x) for x in only_episodes if str(x).strip().isdigit()}
+            if only:
+                filtered: Dict[str, Dict[str, Any]] = {}
+                for gk, g in groups.items():
+                    eps = {ek: cands for ek, cands in g["eps"].items()
+                           if int(ek[1] or 0) in only}
+                    if eps:
+                        filtered[gk] = {"info": g["info"], "eps": eps}
+                if not filtered:
+                    out["status"] = "跳过"
+                    out["detail"] = ("分享里没有指定集数（"
+                                     + "、".join(str(x) for x in sorted(only)) + "）")
+                    return out
+                groups = filtered
 
         # 4. 版本择优 + 与媒体库比对
         strategy = cfg.get("version_strategy") or pansou_service.STRATEGY_HIGHEST
@@ -1710,7 +1975,11 @@ class TaskService:
                 by_ep[(r.get("season"), r.get("episode"))].append(r)
             for ek, cands in g["eps"].items():
                 chosen = (pansou_service.pick_versions({ek: cands}, strategy).get(ek) or [])
-                for action, cand, ver, ex in self._pansou_plan(chosen, by_ep.get(ek) or [],
+                ex_rows = by_ep.get(ek) or []
+                if no_replace and ex_rows:
+                    # 补缺集语义：库里已有这一集 → 整集跳过（不新增版本、不替换）
+                    continue
+                for action, cand, ver, ex in self._pansou_plan(chosen, ex_rows,
                                                                strategy):
                     entry_info = dict(cand["info"])
                     if action == "replace" and ex and ex.get("row"):
@@ -1728,12 +1997,59 @@ class TaskService:
         if not plan:
             out["status"] = "跳过"
             out["detail"] = "媒体库已有，且没有更优版本"
-            if not dry_run:
+            if not dry_run and not ignore_done:
                 self._pansou_record(url, share_code, receive_code, out["detail"])
             return out
         if dry_run:
             out["status"] = "预演"
             out["detail"] = f"待处理 {len(plan)} 个文件"
+            return out
+
+        # 5'. 不转存：直接为来源分享生成 STRM 入库（settings.own_share_transfer 关时，
+        #     或调用方强制 no_transfer —— 追剧走这条，避免暂存区堆副本）
+        #     播放走 play_service 的 source_share 通道（share/downurl 直取），
+        #     完全不碰 receive 接口，不会撞 4200041/4200045，也不占自己网盘空间。
+        if no_transfer or not self._own_share_transfer():
+            ok = 0
+            for p in plan:
+                cand = p["cand"]
+                info = p["info"]
+                orig_name = cand["name"]
+                v_size = int(cand.get("size") or 0)
+                try:
+                    # 每条 STRM 必须有自己指向的分享（share_code/receive_code 在
+                    # 记录上），replace 也新建一条：旧记录留着做审计，媒体库由
+                    # _add_to_library 的 upsert 重指到新记录（与转存模式一致）。
+                    cur_id = ShareLinkModel.create(
+                        original_link=url, share_code=share_code,
+                        receive_code=receive_code, file_name=orig_name,
+                        file_size=v_size,
+                        file_fp=file_fingerprint(orig_name, v_size),
+                        notes=PANSOU_NOTES_PREFIX)
+                    # 记 linked：表示这条 STRM 直接指向来源分享（没有 saved_file_id）
+                    ShareLinkModel.update(cur_id, status="linked")
+                    # _generate_strm 内含同步 115 请求 + time.sleep 退避，必须进线程
+                    await asyncio.to_thread(
+                        self._generate_strm,
+                        cur_id, "", orig_name, info,
+                        version=int(p["version"] or 1),
+                        quality=cand.get("quality") or "",
+                        file_size=v_size,
+                        strm_base_name=self._standard_stem(info, orig_name),
+                        force_redirect=True)
+                    if (ShareLinkModel.get(cur_id) or {}).get("strm_path"):
+                        ok += 1
+                except Exception:
+                    logger.exception("不转存入库失败: %s", orig_name)
+                await asyncio.sleep(0.3)
+            out["added_count"] = ok
+            if any(p["action"] == "add" for p in plan):
+                out["status"] = "新增"
+            elif any(p["action"] == "replace" for p in plan):
+                out["status"] = "替换"
+            else:
+                out["status"] = "跳过"
+            out["detail"] = f"不转存直出 STRM：计划 {len(plan)} 个，成功 {ok} 个"
             return out
 
         # 5. 只转存选中的版本
@@ -1742,10 +2058,11 @@ class TaskService:
                        or (SettingsModel.get("lib_library_cid") or "").strip())
         share_as_folder = (SettingsModel.get("share_as_folder", "1") or "1") == "1"
         fids = [p["cand"]["fid"] for p in plan]
-        before = self._top_ids(target_cid)
+        before = await asyncio.to_thread(self._top_ids, target_cid)
         try:
-            save = client.save_share_files(share_code, receive_code, fids,
-                                           target_cid=target_cid)
+            save = await asyncio.to_thread(
+                client.save_share_files, share_code, receive_code, fids,
+                target_cid=target_cid)
         except Exception as e:
             out["status"] = "失败"
             out["detail"] = f"转存失败: {e}"
@@ -1759,9 +2076,11 @@ class TaskService:
                 out["detail"] = _pansou_save_error(save)
                 return out
         await asyncio.sleep(2)
-        saved = self._resolve_saved_videos(target_cid, before)
+        saved = await asyncio.to_thread(
+            self._resolve_saved_videos, target_cid, before)
         if not saved:
-            saved = self._pansou_locate_saved(target_cid, plan)
+            saved = await asyncio.to_thread(
+                self._pansou_locate_saved, target_cid, plan)
         if not saved:
             out["status"] = "失败"
             out["detail"] = "转存后未定位到文件"
@@ -1793,8 +2112,9 @@ class TaskService:
             standard_name = v_name
             if library_cid:
                 try:
-                    org = await self._organize_into_library(v_fid, v_name, media_info,
-                                                            library_cid)
+                    org = await asyncio.to_thread(
+                        self._organize_into_library,
+                        v_fid, v_name, media_info, library_cid)
                     standard_name = org.get("standard_name") or v_name
                     media_info = org.get("info") or media_info
                     group_cid = org.get("group_cid")
@@ -1804,7 +2124,7 @@ class TaskService:
 
             pickcode = None
             try:
-                fi = client.get_file_info(v_fid)
+                fi = await asyncio.to_thread(client.get_file_info, v_fid)
                 if fi.get("state"):
                     dl = fi.get("data") or []
                     if isinstance(dl, list) and dl:
@@ -1832,10 +2152,10 @@ class TaskService:
         # 7. 分享（顺带生成 STRM + 入媒体库）
         ok = 0
         if share_as_folder and library_cid:
-            ok = await self._share_groups(items, library_cid)
+            ok = await asyncio.to_thread(self._share_groups, items, library_cid)
         else:
             for it in items:
-                if self._share_one(it):
+                if await asyncio.to_thread(self._share_one, it):
                     ok += 1
                 await asyncio.sleep(SHARE_LINK_INTERVAL)
         out["added_count"] = ok
@@ -1856,13 +2176,15 @@ class TaskService:
         """
         cfg = cfg or pansou_service.load_config()
         keywords = [str(k).strip() for k in (cfg.get("keywords") or []) if str(k).strip()]
+        # 实测盘搜 kg="" 返回全量最新收录（total 80+），所以「未配置关键词」=
+        # 按全量最新收录扫一轮，而不是报错空转。
+        full_scan = not keywords
+        if full_scan:
+            keywords = [""]
         empty = {"success": False, "total": 0, "added": 0, "results": [],
-                 "error": "未配置关键词"}
-        if not keywords:
-            return empty
+                 "error": "115 未登录"}
         client = self._client_or_none()
         if not client:
-            empty["error"] = "115 未登录"
             return empty
 
         # 与手工链路互斥：非阻塞获取，拿不到说明已有扫描在跑
@@ -1872,17 +2194,36 @@ class TaskService:
         try:
             limit = int(cfg.get("limit") or pansou_service.DEFAULT_LIMIT)
             api_base = cfg.get("api_base") or pansou_service.DEFAULT_API_BASE
+            # 已处理过的盘搜分享：一次性查出来，在**截断前**整批排除。
+            # 只靠 process_pansou_share 里逐条查的话，feed 最新 N 条恰被处理过
+            # 时，后面没处理过的老候选永远排不进前 N（实测 2026-12-02 卡了 9 小时）。
+            try:
+                processed = ShareLinkModel.get_share_codes_by_source(
+                    PANSOU_NOTES_PREFIX)
+            except Exception:
+                logger.exception("盘搜读取已处理分享码失败")
+                processed = set()
             candidates: List[Dict[str, Any]] = []
             seen: set = set()
             for kw in keywords:
                 try:
-                    raw = pansou_service.search(
+                    # 盘搜是同步 httpx.get（超时 30 秒 × 重试），必须离开事件循环
+                    raw = await asyncio.to_thread(
+                        pansou_service.search,
                         kw, api_base=api_base, cfg=cfg,
-                        limit=min(pansou_service.MAX_LIMIT, max(limit * 3, limit)))
+                        # 全量扫描要看完整 feed（实测 84 条），
+                        # 关键词扫描才按 limit*3 取候选池
+                        limit=pansou_service.MAX_LIMIT if full_scan
+                        else min(pansou_service.MAX_LIMIT, max(limit * 3, limit)),
+                        allow_empty=full_scan)
                 except Exception:
-                    logger.exception("盘搜搜索失败: %s", kw)
+                    logger.exception("盘搜搜索失败: %s", kw or "(全量)")
                     raw = []
-                for it in pansou_service.filter_results(raw, cfg)[:limit]:
+                blank = [it for it in raw if it.get("share_code") not in processed]
+                if full_scan:
+                    logger.info("盘搜全量：feed %s 条，已处理 %s 条，未处理 %s 条",
+                                len(raw), len(raw) - len(blank), len(blank))
+                for it in pansou_service.filter_results(blank, cfg):
                     sc = it.get("share_code")
                     if not sc or sc in seen:
                         continue
@@ -1892,6 +2233,8 @@ class TaskService:
 
             total = len(candidates)
             picked = candidates[:pansou_service.MAX_SHARES_PER_SCAN]
+            logger.info("盘搜本轮：未处理且通过过滤 %d 条，处理 %d 条",
+                        total, len(picked))
             results: List[Dict[str, Any]] = []
             added = 0
             for idx, it in enumerate(picked):
@@ -1905,7 +2248,8 @@ class TaskService:
                 results.append(r)
                 added += int(r.get("added_count") or 0)
                 # 115 接收被限 → 整轮中止，别再打风控接口
-                if _is_receive_blocked():
+                # （不转存模式不调 receive，熔断不该拦它）
+                if self._own_share_transfer() and _is_receive_blocked():
                     results.append({"share_code": "", "url": "", "note": "",
                                     "status": "跳过",
                                     "detail": _receive_block_status(),
@@ -1916,7 +2260,8 @@ class TaskService:
             if not dry_run:
                 pansou_service.record_scan(total=total, added=added, results=results)
             return {"success": True, "total": total, "added": added,
-                    "processed": len(picked), "results": results, "dry_run": dry_run}
+                    "processed": len(picked), "results": results, "dry_run": dry_run,
+                    "full_scan": full_scan}
         finally:
             _pansou_scan_lock.release()
 
@@ -1940,6 +2285,75 @@ class TaskService:
             except Exception:
                 wait = pansou_service.DEFAULT_INTERVAL
             # 分片 sleep，让 stop_monitoring 能更快生效
+            for _ in range(max(1, wait // 5)):
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
+
+    async def monitor_drama(self):
+        """追剧监控：每分钟 tick 一次，只有到期（next_check_at）的才真去盘搜。"""
+        await asyncio.sleep(45)  # 避开启动期其它 115 请求
+        while self.running:
+            try:
+                if self.client:
+                    import drama_service
+                    r = await drama_service.run_due_checks()
+                    if r.get("checked"):
+                        logger.info("追剧检查完成: %s", r)
+            except Exception:
+                logger.exception("追剧监控异常")
+            for _ in range(12):  # 60 秒一 tick
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
+
+    async def monitor_strm_probe(self):
+        """STRM 失效巡检：不转存入库的 STRM 依赖别人的分享，分享被删就播不了。
+
+        周期探活 + 换源重建（strm_probe_service）。间隔与开关都在设置里，
+        每轮重新读，改完不必重启。
+        """
+        import strm_probe_service
+        await asyncio.sleep(180)  # 启动后先等一会，避开登录/监控启动期
+        while self.running:
+            try:
+                if self.client and strm_probe_service.probe_enabled():
+                    r = await strm_probe_service.run_probe()
+                    if r.get("dead"):
+                        logger.warning("STRM 巡检发现失效: %s", r)
+            except Exception:
+                logger.exception("STRM 失效巡检异常")
+            try:
+                wait = strm_probe_service.probe_interval()
+            except Exception:
+                wait = strm_probe_service.DEFAULT_INTERVAL
+            for _ in range(max(1, wait // 5)):
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
+
+    async def monitor_cleanup(self):
+        """定时清理：本地 uploads / 孤儿 STRM / 超限日志，
+        以及（开关打开时）115 网盘暂存区里未被引用的转存残留。
+
+        ⚠️ 播放是 302 直跳 115 CDN，视频流不落本地磁盘；
+           这里清的是运行期垃圾，不是视频缓存。
+        """
+        import storage_cleanup_service
+        await asyncio.sleep(300)  # 启动后先等一会，别和启动期任务抢 IO
+        while self.running:
+            try:
+                if storage_cleanup_service.cleanup_enabled():
+                    r = await asyncio.to_thread(
+                        storage_cleanup_service.run, False, self.client)
+                    if r.get("total_freed"):
+                        logger.info("定时清理完成: 释放 %s", r.get("total_freed_text"))
+            except Exception:
+                logger.exception("定时清理异常")
+            try:
+                wait = storage_cleanup_service.cleanup_interval()
+            except Exception:
+                wait = storage_cleanup_service.DEFAULT_CLEANUP_INTERVAL
             for _ in range(max(1, wait // 5)):
                 if not self.running:
                     return

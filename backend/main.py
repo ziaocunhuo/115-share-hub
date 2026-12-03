@@ -14,6 +14,7 @@ from datetime import datetime
 from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse, FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from pathlib import Path as _Path
 
@@ -24,6 +25,8 @@ from p115_client import P115Client, extract_115_links_from_text
 from task_service import task_service
 from play_service import resolve_play_url
 import ai_service
+import ai_chat_service
+import qq_service
 import tmdb_service
 import cleanup_service
 import library_service
@@ -78,6 +81,7 @@ def _poll_qr_status(payload: dict):
                 if login_resp.get("state"):
                     set_client(client)
                     task_service.client = client
+                    task_service.ensure_monitoring()
                     _qr_login_result = {"status": "logged_in", "message": "登录成功"}
                     return
                 else:
@@ -105,6 +109,8 @@ def _poll_qr_status(payload: dict):
 
 # 初始化FastAPI应用
 app = FastAPI(title="115网盘分享链接管理工具", version="1.0.0")
+# 全站响应压缩：媒体列表约 480KB → 30KB，Element Plus 1MB → 300KB
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 # 使用绝对路径，确保从任何目录启动都能找到文件
 BASE_DIR = Path(__file__).parent.parent
@@ -151,11 +157,20 @@ async def startup_event():
     init_db()
     if task_service.init_client():
         task_service.start_monitoring()
+    # QQ 机器人网关（与 115 登录无关，已绑定才连）
+    try:
+        await qq_service.start()
+    except Exception as e:
+        logger.warning("QQ 网关启动失败: %s", e)
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     task_service.stop_monitoring()
+    try:
+        qq_service.stop()
+    except Exception:
+        pass
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -220,6 +235,8 @@ async def get_qrcode():
                 "qrcode": f"data:image/png;base64,{qrcode_base64}"
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -248,11 +265,14 @@ async def login_by_cookie(request: LoginRequest):
 
         set_client(client)
         task_service.client = client
+        task_service.ensure_monitoring()
 
         return {
             "success": True,
             "data": {"message": "登录成功"}
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -301,6 +321,8 @@ async def list_directories(cid: str = "0"):
             return {"success": True, "data": directories}
         else:
             raise HTTPException(status_code=500, detail="获取目录列表失败")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -332,6 +354,8 @@ async def extract_links(file: UploadFile = File(...)):
                 ]
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -385,6 +409,8 @@ async def process_links(request: ProcessLinksRequest):
                 "message": f"开始处理 {len(links)} 个链接"
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -401,6 +427,8 @@ async def get_task_status(task_id: int):
             "success": True,
             "data": task
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -427,72 +455,10 @@ async def list_links(
                 "offset": offset
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.get("/api/links/{link_id}")
-async def get_link(link_id: int):
-    """获取单个分享链接详情"""
-    try:
-        link = ShareLinkModel.get(link_id)
-        if not link:
-            raise HTTPException(status_code=404, detail="链接不存在")
-
-        return {
-            "success": True,
-            "data": link
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.delete("/api/links/{link_id}")
-async def delete_link(link_id: int):
-    """删除分享链接"""
-    try:
-        link = ShareLinkModel.get(link_id)
-        if not link:
-            raise HTTPException(status_code=404, detail="链接不存在")
-
-        strm_path = link.get("strm_path")
-        if strm_path and Path(strm_path).exists():
-            Path(strm_path).unlink()
-
-        ShareLinkModel.delete(link_id)
-
-        return {
-            "success": True,
-            "data": {"message": "删除成功"}
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@app.post("/api/links/batch-delete")
-async def batch_delete_links(request: dict):
-    """批量删除分享链接（连带删除 STRM 文件）。body: {"ids": [...]}"""
-    ids = request.get("ids") or []
-    if not ids:
-        raise HTTPException(status_code=400, detail="ids 不能为空")
-    ok = fail = 0
-    for lid in ids:
-        try:
-            link = ShareLinkModel.get(lid)
-            if not link:
-                fail += 1
-                continue
-            strm_path = link.get("strm_path")
-            if strm_path and Path(strm_path).exists():
-                try:
-                    Path(strm_path).unlink()
-                except OSError:
-                    pass
-            ShareLinkModel.delete(lid)
-            ok += 1
-        except Exception:
-            fail += 1
-    return {"success": True, "data": {"ok": ok, "fail": fail}}
 
 
 @app.get("/api/links/export")
@@ -550,8 +516,78 @@ async def export_links(format: str = "csv"):
         else:
             raise HTTPException(status_code=400, detail="不支持的导出格式")
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/links/{link_id}")
+async def get_link(link_id: int):
+    """获取单个分享链接详情"""
+    try:
+        link = ShareLinkModel.get(link_id)
+        if not link:
+            raise HTTPException(status_code=404, detail="链接不存在")
+
+        return {
+            "success": True,
+            "data": link
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/links/{link_id}")
+async def delete_link(link_id: int):
+    """删除分享链接"""
+    try:
+        link = ShareLinkModel.get(link_id)
+        if not link:
+            raise HTTPException(status_code=404, detail="链接不存在")
+
+        strm_path = link.get("strm_path")
+        if strm_path and Path(strm_path).exists():
+            Path(strm_path).unlink()
+
+        ShareLinkModel.delete(link_id)
+
+        return {
+            "success": True,
+            "data": {"message": "删除成功"}
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/links/batch-delete")
+async def batch_delete_links(request: dict):
+    """批量删除分享链接（连带删除 STRM 文件）。body: {"ids": [...]}"""
+    ids = request.get("ids") or []
+    if not ids:
+        raise HTTPException(status_code=400, detail="ids 不能为空")
+    ok = fail = 0
+    for lid in ids:
+        try:
+            link = ShareLinkModel.get(lid)
+            if not link:
+                fail += 1
+                continue
+            strm_path = link.get("strm_path")
+            if strm_path and Path(strm_path).exists():
+                try:
+                    Path(strm_path).unlink()
+                except OSError:
+                    pass
+            ShareLinkModel.delete(lid)
+            ok += 1
+        except Exception:
+            fail += 1
+    return {"success": True, "data": {"ok": ok, "fail": fail}}
 
 
 # ============ STRM相关接口 ============
@@ -569,6 +605,9 @@ class StrmModeRequest(BaseModel):
     library_cid: Optional[str] = None            # 整理目标目录 B 的 cid
     auto_organize: Optional[bool] = None         # 转存后是否自动刮削整理
     share_as_folder: Optional[bool] = None       # 整目录分享（剔违规集）
+    own_share_transfer: Optional[bool] = None    # 开=转存到自己的盘再生成分享；关=不转存直出 STRM
+    strm_probe_enabled: Optional[bool] = None    # STRM 失效巡检开关
+    strm_probe_interval: Optional[int] = None    # STRM 失效巡检周期（秒）
 
 
 @app.get("/api/strm/mode")
@@ -586,6 +625,9 @@ async def get_strm_mode():
             "library_cid": SettingsModel.get("library_cid", "") or "",
             "auto_organize": SettingsModel.get("auto_organize", "1") == "1",
             "share_as_folder": SettingsModel.get("share_as_folder", "1") == "1",
+            "own_share_transfer": task_service._own_share_transfer(),
+            "strm_probe_enabled": SettingsModel.get("strm_probe_enabled", "1") != "0",
+            "strm_probe_interval": int(SettingsModel.get("strm_probe_interval", "3600") or 3600),
         },
     }
 
@@ -612,7 +654,30 @@ async def set_strm_mode(request: StrmModeRequest):
         SettingsModel.set("auto_organize", "1" if request.auto_organize else "0")
     if request.share_as_folder is not None:
         SettingsModel.set("share_as_folder", "1" if request.share_as_folder else "0")
+    if request.own_share_transfer is not None:
+        SettingsModel.set("own_share_transfer",
+                          "1" if request.own_share_transfer else "0")
+    if request.strm_probe_enabled is not None:
+        SettingsModel.set("strm_probe_enabled",
+                          "1" if request.strm_probe_enabled else "0")
+    if request.strm_probe_interval is not None:
+        SettingsModel.set("strm_probe_interval", str(max(600, int(request.strm_probe_interval))))
     return {"success": True, "data": {"message": "已保存，点「重新生成全部」让存量 STRM 按新模式重写"}}
+
+
+@app.post("/api/strm/probe")
+async def probe_strm(repair: bool = True):
+    """手动触发 STRM 失效巡检（不转存入库的 STRM 依赖别人的分享）。"""
+    import strm_probe_service
+    try:
+        r = await strm_probe_service.run_probe(
+            limit_repair=3 if repair else 0)
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("STRM 失效巡检失败")
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/strm/sync")
@@ -625,6 +690,8 @@ async def sync_strm():
     import asyncio as _asyncio
     try:
         result = await _asyncio.to_thread(task_service.sync_strm_to_115)
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception("STRM 巡检失败")
         raise HTTPException(status_code=500, detail=str(e))
@@ -638,13 +705,18 @@ async def regenerate_strm(link_id: int):
     if not link:
         raise HTTPException(status_code=404, detail="记录不存在")
     pickcode = link.get("saved_pickcode") or ""
+    # 不转存记录（status=linked）没有自己的网盘文件，只能写 302 播放地址
+    linked = (link.get("status") == "linked") or not (link.get("saved_file_id") or "").strip()
     try:
-        if (SettingsModel.get("strm_mode") or "").strip() == "redirect":
-            task_service._generate_strm(link_id, "", link.get("file_name") or f"video_{link_id}")
+        if linked or (SettingsModel.get("strm_mode") or "").strip() == "redirect":
+            task_service._generate_strm(link_id, "", link.get("file_name") or f"video_{link_id}",
+                                        force_redirect=linked)
         elif pickcode:
             task_service._generate_strm(link_id, pickcode, link.get("file_name") or f"video_{link_id}")
         else:
             raise RuntimeError("无 pickcode，无法生成直链模式 STRM")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"生成失败: {e}")
     link = ShareLinkModel.get(link_id)
@@ -666,8 +738,10 @@ async def batch_regenerate_strm(request: dict):
             if not link:
                 continue
             pickcode = link.get("saved_pickcode") or ""
-            if (SettingsModel.get("strm_mode") or "").strip() == "redirect" or pickcode:
-                task_service._generate_strm(lid, pickcode, link.get("file_name") or f"video_{lid}")
+            linked = (link.get("status") == "linked") or not (link.get("saved_file_id") or "").strip()
+            if linked or (SettingsModel.get("strm_mode") or "").strip() == "redirect" or pickcode:
+                task_service._generate_strm(lid, pickcode, link.get("file_name") or f"video_{lid}",
+                                            force_redirect=linked)
                 ok += 1
             else:
                 fail += 1
@@ -695,6 +769,8 @@ async def list_strm_files():
             "success": True,
             "data": strm_files
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -719,6 +795,8 @@ async def get_strm_file(filename: str, raw: int = 0):
                 "content": content
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -727,8 +805,13 @@ async def get_strm_file(filename: str, raw: int = 0):
 
 @app.get("/play/{link_id}")
 @app.get("/play/{link_id}/{file_name}")
-async def play_redirect(request: Request, link_id: int, file_name: str = "video.mp4"):
+async def play_redirect(request: Request, link_id: int, file_name: str = "video.mp4",
+                        media_id: Optional[int] = None, source: Optional[str] = None):
     """302 到真实播放直链。STRM/外部播放器直接打开这个地址即可播放。
+
+    可选 query：
+      - media_id=N  按该媒体条目的 play_source 设置取链（媒体库播放时带上）
+      - source=auto|original|mine  本次强制指定来源（临时覆盖）
 
     ⚠️ 必须把**播放器的 User-Agent** 透传给取链逻辑：
        走自有网盘直链通道时，115 的 CDN 签名绑 UA（URL 里 f=1），
@@ -739,10 +822,16 @@ async def play_redirect(request: Request, link_id: int, file_name: str = "video.
         fname = unquote(file_name) if file_name else "video.mp4"
         client = task_service.client or get_client()
         ua = request.headers.get("user-agent") if request is not None else None
-        result = resolve_play_url(client, link_id, fname, user_agent=ua)
+        # 取链是同步 115 请求（可能多次重试）：必须进线程，否则 Emby 一次
+        # 扫描几十个 STRM 就会把事件循环堵死（QQ 长连接同时断掉）
+        result = await asyncio.to_thread(
+            resolve_play_url, client, link_id, fname, ua,
+            media_id, source)
         return RedirectResponse(result["url"], status_code=302)
     except LookupError:
         raise HTTPException(status_code=404, detail="记录不存在")
+    except HTTPException:
+        raise
     except Exception as e:
         # 底层解析/网络异常统一翻译成人话，避免播放器显示一串代码
         msg = str(e)
@@ -753,12 +842,125 @@ async def play_redirect(request: Request, link_id: int, file_name: str = "video.
         raise HTTPException(status_code=502, detail=msg)
 
 
+# ============ 播放历史 / 断点续播 ============
+
+class PlayHistoryReport(BaseModel):
+    media_id: int
+    position: float = 0
+    duration: float = 0
+
+
+@app.post("/api/play/history")
+async def play_history_report(body: PlayHistoryReport):
+    """记录播放进度（前端播放器每 10 秒上报一次）。"""
+    try:
+        import play_history_service
+        r = play_history_service.record(body.media_id, body.position, body.duration)
+        if not r.get("success"):
+            raise HTTPException(status_code=404, detail=r.get("message") or "媒体条目不存在")
+        return r
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/play/history")
+async def play_history_list():
+    """播放历史清单：同一作品合并成一组（一张封面）。"""
+    try:
+        import play_history_service
+        return {"success": True, "data": {"items": play_history_service.list_grouped()}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ⚠️ /work 必须定义在 /{media_id} 之前，否则 "work" 会被 int 路径参数吞成 422
+@app.delete("/api/play/history/work")
+async def play_history_delete_work(work_key: str):
+    """移除一部作品的全部播放历史。"""
+    try:
+        import play_history_service
+        return play_history_service.delete_work(work_key)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/play/history/{media_id}")
+async def play_history_delete_entry(media_id: int):
+    """移除单集（单条媒体）的播放历史。"""
+    try:
+        import play_history_service
+        return play_history_service.delete_entry(media_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/play/history")
+async def play_history_clear():
+    """清空全部播放历史。"""
+    try:
+        import play_history_service
+        return play_history_service.clear_all()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ 播放来源开关 ============
+
+class PlaySourceRequest(BaseModel):
+    source: Optional[str] = None   # auto | original | mine
+
+
+@app.get("/api/play/source")
+async def get_play_source():
+    """当前播放来源设置 + 各选项说明。"""
+    from play_service import (PLAY_SOURCES, PLAY_SOURCE_LABELS,
+                              PLAY_SOURCE_CHANNELS, get_play_source)
+    src = get_play_source()
+    return {
+        "success": True,
+        "data": {
+            "source": src,
+            "options": [
+                {"value": v, "label": PLAY_SOURCE_LABELS.get(v, v),
+                 "channels": list(PLAY_SOURCE_CHANNELS.get(v, ()))}
+                for v in PLAY_SOURCES
+            ],
+        },
+    }
+
+
+@app.post("/api/play/source")
+async def set_play_source(request: PlaySourceRequest):
+    """保存播放来源设置。"""
+    from play_service import set_play_source as _set
+    try:
+        src = _set(request.source or "")
+        return {"success": True, "data": {"source": src, "message": "播放来源已保存"}}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 # ============ AI 识别 / 分类改名 ============
 
 class AIConfigRequest(BaseModel):
     api_url: str = ""
     api_key: Optional[str] = None
     model: str = ""
+    chat_model: Optional[str] = None
 
 
 @app.get("/api/ai/config")
@@ -770,6 +972,7 @@ async def get_ai_config():
         "data": {
             "api_url": cfg.get("api_url", ""),
             "model": cfg.get("model", ""),
+            "chat_model": SettingsModel.get("ai_chat_model", ""),
             "api_key_set": bool(key),
             "api_key_masked": (key[:6] + "****" + key[-4:]) if len(key) > 12 else ("****" if key else ""),
         },
@@ -782,6 +985,8 @@ async def save_ai_config(request: AIConfigRequest):
     if request.api_key is not None and "****" not in request.api_key:
         SettingsModel.set("ai_api_key", request.api_key.strip())
     SettingsModel.set("ai_model", request.model.strip())
+    if request.chat_model is not None:
+        SettingsModel.set("ai_chat_model", request.chat_model.strip())
     return {"success": True, "data": {"message": "AI 配置已保存"}}
 
 
@@ -795,6 +1000,8 @@ async def list_ai_models():
     try:
         models = await ai_service.list_models()
         return {"success": True, "data": models}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -809,6 +1016,314 @@ async def ai_recognize(request: dict):
     return {"success": True, "data": results}
 
 
+# ============ AI 助手（对话式管理） ============
+
+class AiChatRequest(BaseModel):
+    message: str
+    session_id: Optional[str] = None
+    model: Optional[str] = None
+
+
+@app.post("/api/ai/chat")
+async def ai_chat(request: AiChatRequest):
+    """AI 助手对话入口（前端与 QQ 共用同一套逻辑）。
+
+    破坏性操作不会直接执行，而是返回 needs_confirm=true + 计划清单，
+    需要再调 /api/ai/chat/confirm 确认。
+    model 可单独指定本次对话使用的模型（AI 助手独立切模型），留空用默认模型。
+    """
+    text = (request.message or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="message 不能为空")
+    session_id = (request.session_id or "").strip() or "web:default"
+    # 会话模型优先级：本次请求指定 > 「AI 助手」专属模型 > 默认模型
+    model = (request.model or "").strip() or (SettingsModel.get("ai_chat_model", "") or "").strip()
+    try:
+        result = await ai_chat_service.handle_message(session_id, text, model=model or None)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("AI 助手对话失败")
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"success": True, "data": result}
+
+
+class AiChatConfirmRequest(BaseModel):
+    plan_id: int
+    confirm: bool = False
+
+
+@app.post("/api/ai/chat/confirm")
+async def ai_chat_confirm(request: AiChatConfirmRequest):
+    """确认或拒绝一条待执行计划。confirm=true 才会真正执行。"""
+    try:
+        result = await ai_chat_service.confirm_plan(request.plan_id, bool(request.confirm))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("AI 助手确认计划失败")
+        raise HTTPException(status_code=500, detail=str(e))
+    return {"success": True, "data": result}
+
+
+@app.get("/api/ai/chat/history")
+async def ai_chat_history(session_id: str = "web:default"):
+    """取会话历史（消息 + 计划状态）。"""
+    try:
+        return {"success": True, "data": ai_chat_service.get_history(session_id)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/ai/chat/history")
+async def ai_chat_history_clear(session_id: str = "web:default"):
+    """清空会话历史。"""
+    try:
+        return {"success": True, "data": ai_chat_service.clear_history(session_id)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ QQ 机器人（QQ 开放平台官方机器人） ============
+
+@app.get("/api/qq/status")
+async def qq_status():
+    """QQ 机器人连接状态 / 是否已绑定 / 主人 openid。"""
+    try:
+        return {"success": True, "data": qq_service.get_status()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/qq/qrcode")
+async def qq_qrcode():
+    """生成绑定二维码（扫码授权 QQ 机器人）。"""
+    try:
+        r = await qq_service.create_bind_task()
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/qq/qrcode/status")
+async def qq_qrcode_status(task_id: str = ""):
+    """轮询绑定结果。"""
+    try:
+        r = await qq_service.poll_bind_result(task_id)
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/qq/unbind")
+async def qq_unbind():
+    """解绑（清凭据 + 停网关）。"""
+    try:
+        return {"success": True, "data": qq_service.unbind()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/qq/test")
+async def qq_test():
+    """发一条测试消息给主人（验证 token / 权限）。"""
+    try:
+        r = await qq_service.test_send()
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ 追剧日历 ============
+
+@app.get("/api/drama/notify")
+async def drama_notify_get():
+    """新集入库通知开关状态。"""
+    try:
+        import drama_service
+        return {"success": True, "data": {"enabled": drama_service.notify_enabled()}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/drama/notify")
+async def drama_notify_set(request: dict):
+    """保存新集入库通知开关。body: {enabled: bool}"""
+    try:
+        import drama_service
+        enabled = bool(request.get("enabled"))
+        SettingsModel.set(drama_service.K_NOTIFY, "1" if enabled else "0")
+        return {"success": True, "data": {"enabled": enabled}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/drama/list")
+async def drama_list(status: Optional[str] = None):
+    """追剧清单（含进度与下次检查时间的展示文案）。"""
+    try:
+        import drama_service
+        items = drama_service.list_follows(status=(status or "").strip() or None)
+        return {"success": True, "data": {"items": items, "count": len(items)}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/drama/add")
+async def drama_add(request: dict):
+    """添加追剧。body: {title, season?, tmdb_id?, update_weekday?, total_episodes?, update_time?}"""
+    try:
+        import drama_service
+        title = str(request.get("title") or "").strip()
+        if not title:
+            raise HTTPException(status_code=400, detail="title 不能为空")
+        item = await drama_service.add_follow(
+            title=title,
+            season=request.get("season") or 1,
+            tmdb_id=str(request.get("tmdb_id") or ""),
+            update_weekday=request.get("update_weekday"),
+            total_episodes=request.get("total_episodes"),
+            update_time=str(request.get("update_time") or drama_service.DEFAULT_UPDATE_TIME),
+        )
+        return {"success": True, "data": item}
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/drama/{drama_id}/update")
+async def drama_update(drama_id: int, request: dict):
+    """修改追剧配置。body: {update_weekday?, update_time?, total_episodes?, status?, season?}"""
+    try:
+        import drama_service
+        from database import DramaModel
+        follow = DramaModel.get(drama_id)
+        if not follow:
+            raise HTTPException(status_code=404, detail="追剧记录不存在")
+        patch: Dict[str, Any] = {}
+        if "update_weekday" in request:
+            raw = request.get("update_weekday")
+            try:
+                wd = int(raw) if raw not in (None, "") else None
+            except (TypeError, ValueError):
+                wd = None
+            patch["update_weekday"] = wd if (wd and 1 <= wd <= 7) else None
+        if request.get("update_time"):
+            patch["update_time"] = str(request["update_time"]).strip()
+        if "total_episodes" in request:
+            raw = request.get("total_episodes")
+            try:
+                total = int(raw) if raw not in (None, "") else None
+            except (TypeError, ValueError):
+                total = None
+            patch["total_episodes"] = total if (total and total > 0) else None
+        if request.get("status"):
+            st = str(request["status"]).strip().lower()
+            if st not in (drama_service.STATUS_ACTIVE, drama_service.STATUS_PAUSED):
+                raise HTTPException(status_code=400, detail="status 只能是 active / paused")
+            patch["status"] = st
+        if request.get("season") not in (None, ""):
+            try:
+                patch["season"] = max(1, int(request["season"]))
+            except (TypeError, ValueError):
+                pass
+        DramaModel.update(drama_id, **patch)
+        follow = DramaModel.get(drama_id) or follow
+        # 配置变了（周几/时刻/季）→ 重算下次检查时间
+        await drama_service.async_refresh_air_dates(follow)
+        follow = DramaModel.get(drama_id) or follow
+        drama_service._sync_progress(follow)
+        follow = DramaModel.get(drama_id) or follow
+        return {"success": True, "data": drama_service.decorate(follow)}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/drama/{drama_id}/check")
+async def drama_check(drama_id: int):
+    """立即检查一次（同步返回结果，前端转圈等）。"""
+    try:
+        import drama_service
+        from database import DramaModel
+        follow = DramaModel.get(drama_id)
+        if not follow:
+            raise HTTPException(status_code=404, detail="追剧记录不存在")
+        if not get_client().cookies:
+            raise HTTPException(status_code=400, detail="115 未登录")
+        r = await drama_service.check_follow(follow, force=True)
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/drama/{drama_id}/refresh")
+async def drama_refresh(drama_id: int):
+    """重拉 TMDB 播出日期并重算下次检查时间。"""
+    try:
+        import drama_service
+        from database import DramaModel
+        follow = DramaModel.get(drama_id)
+        if not follow:
+            raise HTTPException(status_code=404, detail="追剧记录不存在")
+        r = await drama_service.async_refresh_air_dates(follow)
+        follow = DramaModel.get(drama_id) or follow
+        drama_service._sync_progress(follow)
+        follow = DramaModel.get(drama_id) or follow
+        return {"success": True, "data": {
+            "item": drama_service.decorate(follow),
+            "episodes": len(r.get("air_dates") or []),
+            "next_air_date": r.get("next_air_date"),
+            "next_check_at": r.get("next_check_at"),
+        }}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/drama/{drama_id}")
+async def drama_delete(drama_id: int):
+    """移除追剧（只删追剧配置，不动媒体库/分享/网盘文件）。"""
+    try:
+        from database import DramaModel
+        follow = DramaModel.get(drama_id)
+        if not follow:
+            raise HTTPException(status_code=404, detail="追剧记录不存在")
+        DramaModel.delete(drama_id)
+        return {"success": True, "data": {"id": drama_id, "title": follow.get("title")}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/api/ai/rename-links")
 async def ai_rename_links(request: dict):
     """对分享链接记录执行 AI 改名：重命名 STRM 文件 + 更新链接记录 + 同步媒体库。
@@ -816,65 +1331,22 @@ async def ai_rename_links(request: dict):
 
     防超负荷：AI 识别一次批量提交（原本逐条调 = N 次请求），
     TMDB 刮削靠 tmdb_service 的缓存 + 节流控制频率。
+
+    实现已下沉到 ai_chat_service.rename_links（AI 助手复用同一份），返回结构不变。
     """
     link_ids = request.get("link_ids") or []
     if not link_ids:
         raise HTTPException(status_code=400, detail="link_ids 不能为空")
-    client = task_service.client or get_client()
-    results = []
-    # 先取出所有待处理的文件名，一次性批量 AI 识别
-    links: List[Tuple[int, Dict[str, Any], str]] = []
-    for lid in link_ids:
-        link = ShareLinkModel.get(lid)
-        if not link:
-            results.append({"link_id": lid, "success": False, "message": "记录不存在"})
-            continue
-        links.append((lid, link, link.get("file_name") or ""))
-    infos: List[Dict[str, Any]] = []
-    if links:
-        try:
-            infos = await ai_service.recognize_names([f[2] for f in links])
-        except Exception as e:
-            logger.exception("批量 AI 识别失败")
-            infos = []
-        if len(infos) != len(links):
-            infos = list(infos) + [{} for _ in range(len(links) - len(infos))]
-    for (lid, link, fname), info in zip(links, infos):
-        try:
-            if not info:
-                info = regex_parse(fname)
-            info = await _tmdb_enrich(info, scrape=request.get("scrape", True))
-            new_name = info["new_name"]
-            # 重命名 STRM 文件
-            old_path = link.get("strm_path")
-            new_strm_path = None
-            if old_path and _Path(old_path).exists():
-                new_strm = _Path(old_path).parent / f"{_sanitize_filename(new_name)}.strm"
-                if new_strm != _Path(old_path):
-                    _Path(old_path).rename(new_strm)
-                new_strm_path = str(new_strm)
-            ShareLinkModel.update(lid, file_name=new_name, strm_path=new_strm_path)
-            # 同步媒体库（含 TMDB 刮削信息）
-            if request.get("apply_library", True):
-                tmdb = info.get("tmdb") or {}
-                MediaModel.upsert(
-                    name=info["title"], category=info["category"], year=info.get("year"),
-                    season=info.get("season"), episode=info.get("episode"),
-                    source_link_id=lid, source_name=fname,
-                    strm_path=new_strm_path, strm_name=_Path(new_strm_path).name if new_strm_path else None,
-                    identify_source=info["source"],
-                )
-                if tmdb:
-                    mid = MediaModel.find_by_source_link(lid)
-                    if mid:
-                        MediaModel.update(mid["id"], poster_url=tmdb.get("poster_url") or None,
-                                          overview=tmdb.get("overview") or None,
-                                          rating=tmdb.get("rating"), tmdb_id=tmdb.get("tmdb_id") or None,
-                                          original_name=tmdb.get("original_name") or None)
-            results.append({"link_id": lid, "success": True, "old": fname, "new": new_name,
-                            "category": info["category"], "source": info["source"]})
-        except Exception as e:
-            results.append({"link_id": lid, "success": False, "message": str(e)})
+    try:
+        results = await ai_chat_service.rename_links(
+            link_ids,
+            apply_library=bool(request.get("apply_library", True)),
+            scrape=bool(request.get("scrape", True)))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("AI 批量改名失败")
+        raise HTTPException(status_code=500, detail=str(e))
     return {"success": True, "data": results}
 
 
@@ -930,27 +1402,7 @@ async def test_tmdb():
 
 async def _tmdb_enrich(info: dict, scrape: bool = True) -> dict:
     """把 TMDB 刮削结果合并进 AI/正则识别结果 info（有 key 且启用时）。"""
-    if scrape and tmdb_service.tmdb_enabled():
-        try:
-            t = await tmdb_service.scrape(info.get("title") or "", info.get("year"), info.get("category"))
-            if t:
-                # 用 TMDB 的中文名替换标题（更准），年份以 TMDB 为准
-                info["title"] = t["name"]
-                if t.get("year"):
-                    info["year"] = t["year"]
-                # 六分类（电影/电视剧/综艺/动漫/动画片/纪录片）——靠 TMDB genre 判定
-                genres = t.get("genres") or []
-                if genres:
-                    info["category"] = category_rules.classify_by_genres(
-                        genres, t.get("media_type") or "movie", t["name"],
-                        t.get("keywords") or [])
-                elif t.get("media_type"):
-                    info["category"] = t["media_type"]
-                info["tmdb"] = t
-                info["source"] = "tmdb"
-        except Exception as e:
-            logger.warning(f"TMDB enhance failed: {e}")
-    return info
+    return await ai_service.enrich_with_tmdb(info, scrape=scrape)
 
 
 @app.post("/api/media/{media_id}/scrape")
@@ -979,53 +1431,119 @@ async def media_scrape_one(media_id: int):
 
 @app.post("/api/media/scrape-all")
 async def media_scrape_all(request: dict = None):
-    """批量 TMDB 刮削：优先刮没有海报的条目。body: {"limit": 50}
+    """批量 TMDB 刮削：优先刮没有海报的条目。
 
-    body.reclassify=True 时，连已有封面的老条目也重刮（只为把 movie/tv 两分类
-    重新判定成六分类），分类不变得不动，避免无谓的写库。
+    body: {"limit": 50, "exclude_ids": [..], "reclassify": false}
+      - limit: 本次最多处理多少行（前端分批调用，每批刷新 UI）
+      - exclude_ids: 已处理过仍没刮到的行，前端在后续批次里排除，避免反复打接口
+      - reclassify=True 时，连已有封面的老条目也重刮（只为把 movie/tv 两分类
+        重新判定成六分类）
+
+    返回 data = {"ok", "fail", "total", "remaining", "missed": [{id,name,category,year}]}
+      - remaining: 除本批外还剩多少缺海报的行（前端据此决定是否继续下一批）
+      - missed: 本批没刮到的条目名（给用户解释「为什么还是灰的」）
 
     防限流：
       - 同名同年的条目只刮一次（一部剧 50 集共用一份结果），其余直接套用。
+      - 名字查不到时做两级兜底，避免衍生单期/特辑整批出网又全灭：
+          1) 同来源链接下已有海报的行（整目录分享里个别文件解析异常）
+          2) 库内已有作品名是当前标题前缀（「非正式会谈特别节目…」→《非正式会谈》）
       - 每次出网间隔由 tmdb_service._throttle 统一控制。
     """
-    limit = int((request or {}).get("limit") or 50)
-    reclassify = bool((request or {}).get("reclassify"))
-    items = MediaModel.list_all(limit=2000)
+    body = request or {}
+    limit = int(body.get("limit") or 50)
+    reclassify = bool(body.get("reclassify"))
+    exclude_ids = {int(x) for x in (body.get("exclude_ids") or []) if str(x).isdigit()}
+    items = MediaModel.list_all(limit=20000)
     if reclassify:
-        todo = [it for it in items
-                if not it.get("poster_url") or it.get("category") in ("movie", "tv")][:limit]
+        pool = [it for it in items
+                if not it.get("poster_url") or it.get("category") in ("movie", "tv")]
     else:
-        todo = [it for it in items if not it.get("poster_url")][:limit]
+        pool = [it for it in items if not it.get("poster_url")]
+    todo = [it for it in pool if it["id"] not in exclude_ids][:limit]
+    remaining = max(0, len(pool) - len(exclude_ids) - len(todo))
+
+    # 兜底素材：已有海报且已识别作品的行
+    parent_by_link: Dict[int, Dict[str, Any]] = {}
+    named_works: List[Dict[str, Any]] = []
+    for it in items:
+        if not (it.get("poster_url") and it.get("tmdb_id")):
+            continue
+        lid = it.get("source_link_id")
+        if lid:
+            parent_by_link.setdefault(lid, it)
+        nm = (it.get("name") or "").strip()
+        if len(nm) >= 3:
+            named_works.append({"name": nm, "row": it})
+    # 长名字优先，避免短名抢先匹配（「非正式」类前缀太长会误伤，这里只认整名前缀）
+    named_works.sort(key=lambda x: -len(x["name"]))
+
+    def inherit_parent(it: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        parent = parent_by_link.get(it.get("source_link_id"))
+        if not parent:
+            title = (it.get("name") or "").strip()
+            if title:
+                for w in named_works:
+                    if title.startswith(w["name"]) and title != w["name"]:
+                        parent = w["row"]
+                        break
+        if not parent:
+            return None
+        # 只继承识别结果（海报/简介/评分/TMDB id），名字与分类保留本行的。
+        return {"tmdb_id": parent.get("tmdb_id"),
+                "media_type": "",
+                "name": it.get("name") or parent.get("name"),
+                "year": it.get("year") or parent.get("year"),
+                "poster_url": parent.get("poster_url"),
+                "overview": parent.get("overview"),
+                "rating": parent.get("rating"),
+                "genres": [], "keywords": []}
+
     ok = fail = 0
+    missed: List[Dict[str, Any]] = []
     # 同作品只刮一次：key = 标题+年份+分类
     scraped: Dict[str, Optional[Dict[str, Any]]] = {}
     for it in todo:
         tkey = "|".join([(it.get("name") or "").strip().lower(),
                          str(it.get("year") or ""),
                          it.get("category") or ""])
+        reused = False
         if tkey in scraped:
             t = scraped[tkey]
         else:
             t = await tmdb_service.scrape(it.get("name") or "", it.get("year"),
                                           it.get("category"))
+            if not t:
+                t = inherit_parent(it)
+                reused = bool(t)
             scraped[tkey] = t
         if t:
-            cat = category_rules.classify_by_genres(t.get("genres") or [],
-                                                    t.get("media_type") or "movie",
-                                                    t.get("name") or it.get("name") or "",
-                                                    t.get("keywords") or [])
-            if not (t.get("genres") or []):
-                cat = t.get("media_type") or it.get("category")
-            MediaModel.update(it["id"], name=t["name"], year=t.get("year"),
-                              category=cat,
-                              poster_url=t.get("poster_url") or None, overview=t.get("overview") or None,
-                              rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
-                              original_name=t.get("original_name") or None,
-                              identify_source="tmdb")
+            if reused:
+                MediaModel.update(it["id"], poster_url=t.get("poster_url") or None,
+                                  overview=t.get("overview") or None,
+                                  rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
+                                  identify_source="tmdb")
+            else:
+                cat = category_rules.classify_by_genres(t.get("genres") or [],
+                                                        t.get("media_type") or "movie",
+                                                        t.get("name") or it.get("name") or "",
+                                                        t.get("keywords") or [])
+                if not (t.get("genres") or []):
+                    cat = t.get("media_type") or it.get("category")
+                MediaModel.update(it["id"], name=t["name"], year=t.get("year"),
+                                  category=cat,
+                                  poster_url=t.get("poster_url") or None, overview=t.get("overview") or None,
+                                  rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
+                                  original_name=t.get("original_name") or None,
+                                  identify_source="tmdb")
             ok += 1
         else:
             fail += 1
-    return {"success": True, "data": {"ok": ok, "fail": fail, "total": len(todo)}}
+            missed.append({"id": it["id"], "name": it.get("name") or "",
+                           "category": it.get("category") or "",
+                           "year": it.get("year")})
+    return {"success": True, "data": {"ok": ok, "fail": fail, "total": len(todo),
+                                      "remaining": remaining, "missed": missed}}
 
 
 # ============ 媒体库 ============
@@ -1034,19 +1552,88 @@ async def media_scrape_all(request: dict = None):
 async def media_list(category: Optional[str] = None, keyword: Optional[str] = None,
                      limit: int = 500, offset: int = 0):
     items = MediaModel.list_all(category=category, keyword=keyword, limit=limit, offset=offset)
-    counts = {c: MediaModel.count(category=c) for c in category_rules.ALL_CATEGORIES}
-    counts["all"] = MediaModel.count()
+    # 统计口径：按「作品」算（一部剧不论多少集都算 1），不是按入库行数（一行=一集）。
+    counts = {c: MediaModel.count_works(category=c) for c in category_rules.ALL_CATEGORIES}
+    counts["all"] = MediaModel.count_works()
+    episodes = {c: MediaModel.count_episodes(category=c) for c in category_rules.ALL_CATEGORIES}
+    episodes["all"] = MediaModel.count_episodes()
     return {
         "success": True,
         "data": {
             "items": items,
             "total": MediaModel.count(category=category),
             "counts": counts,
+            "episodes": episodes,
             # 兼容旧前端字段
             "movie": counts["movie"],
             "tv": counts["tv"],
         },
     }
+
+
+@app.get("/api/media/suggest")
+async def media_suggest(q: str = "", category: Optional[str] = None, limit: int = 8):
+    """搜索无结果时的相近作品推荐。
+
+    覆盖三类输入偏差：
+      1. 同音错字（凡人 → 烦人、练气 → 炼气）：这两个是不同的字，
+         但 rest 部分一致，difflib 序列相似度能到 0.8；
+      2. 文字顺序搞错（人凡修仙传）：用「排序后字符串相似」+ 字符集合重合率；
+      3. 少量错字/少字（斗破苍穷）：difflib 原序相似度直接命中。
+    不用第三方拼音库：同音不同字在 SequenceMatcher 下已经能拿到高分，
+    加拼音只会引入安装依赖和常见字表维护成本。
+    """
+    import difflib
+
+    q = (q or "").strip()
+
+    def _norm(s: str) -> str:
+        # 统一小写，只保留汉字/字母/数字（去掉空格、标点、季集号等干扰）
+        return "".join(ch for ch in (s or "").lower() if ch.isalnum())
+
+    target = _norm(q)
+    # 单字查询命中面太宽，不做相近推荐（子串查询本身已能覆盖）
+    if len(target) < 2:
+        return {"success": True, "data": {"items": []}}
+
+    rows = MediaModel.list_distinct_names(category=category)
+
+    tset = set(target)
+    t_sorted = "".join(sorted(target))
+
+    def _score(name: str) -> float:
+        n = _norm(name)
+        if not n:
+            return 0.0
+        if target in n or n in target:
+            return 0.99
+        seq = difflib.SequenceMatcher(None, target, n).ratio()
+        rev = difflib.SequenceMatcher(
+            None, t_sorted, "".join(sorted(n))).ratio()
+        jaccard = len(tset & set(n)) / (len(tset | set(n)) or 1)
+        return max(seq, rev * 0.98, jaccard * 0.9)
+
+    scored = []
+    for d in rows:
+        sc = _score(d.get("name") or "")
+        if sc >= 0.5:
+            scored.append((sc, d))
+    scored.sort(key=lambda x: (-x[0], -(x[1].get("max_id") or 0)))
+    items = [{**d, "score": round(sc, 3)}
+             for sc, d in scored[:max(1, min(limit, 20))]]
+    return {"success": True, "data": {"items": items}}
+
+
+@app.get("/api/media/work")
+async def media_by_work(work_key: str):
+    """按作品聚合键取该作品全部媒体行（播放历史点封面拉分集列表用）。"""
+    try:
+        items = MediaModel.list_by_work_key(work_key)
+        return {"success": True, "data": {"items": items}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.post("/api/media/scan")
@@ -1083,10 +1670,123 @@ def regex_parse_safe(name: str):
     return regex_parse(name)
 
 
+@app.post("/api/media/{media_id}/play-source")
+async def media_set_play_source(media_id: int, request: PlaySourceRequest):
+    """给单个媒体条目设置播放来源；传 null/空串 = 跟随全局。"""
+    item = MediaModel.get(media_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    raw = (request.source or "").strip().lower()
+    if raw and raw not in ("auto", "original", "mine"):
+        raise HTTPException(status_code=400, detail="播放来源必须是 auto / original / mine")
+    MediaModel.update(media_id, play_source=raw)
+    from play_service import get_play_source
+    effective = raw if raw and raw != "auto" else get_play_source()
+    return {"success": True, "data": {"media_id": media_id, "play_source": raw,
+                                      "effective": effective,
+                                      "message": "已跟随全局" if not raw else "已设为 " + raw}}
+
+
 @app.delete("/api/media/{media_id}")
 async def media_delete(media_id: int):
     MediaModel.delete(media_id)
     return {"success": True, "data": {"message": "已移出媒体库"}}
+
+
+# ============ 本地临时文件清理 ============
+
+class CleanupSettingsRequest(BaseModel):
+    enabled: Optional[bool] = None
+    interval: Optional[int] = None            # 秒
+    upload_keep_hours: Optional[int] = None
+    log_max_mb: Optional[int] = None
+    cloud_tmp: Optional[bool] = None          # 是否清理 115 网盘暂存区
+
+
+def _cleanup_client():
+    """取当前 115 客户端（未登录返回 None，清理服务会自行降级）。"""
+    try:
+        return task_service.client
+    except Exception:
+        return None
+
+
+@app.get("/api/cleanup/info")
+async def cleanup_info():
+    """临时目录占用现状（uploads / 孤儿 STRM / 日志 / 115 网盘暂存区）。"""
+    import storage_cleanup_service
+    try:
+        import asyncio as _aio
+        # 网盘扫描是网络 IO，放线程池
+        data = await _aio.to_thread(storage_cleanup_service.info, _cleanup_client())
+        return {"success": True, "data": data}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("读取清理统计失败")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cleanup/run")
+async def cleanup_run(dry_run: bool = False):
+    """执行一次清理。dry_run=true 只统计不删除。"""
+    import storage_cleanup_service
+    try:
+        import asyncio as _aio
+        # 文件删除 / 网盘调用都是阻塞 IO，放到线程池避免卡事件循环
+        r = await _aio.to_thread(storage_cleanup_service.run, dry_run, _cleanup_client())
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("临时文件清理失败")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/cleanup/settings")
+async def cleanup_settings(request: CleanupSettingsRequest):
+    """保存清理开关与参数。"""
+    if request.enabled is not None:
+        SettingsModel.set("cleanup_enabled", "1" if request.enabled else "0")
+    if request.interval is not None:
+        SettingsModel.set("cleanup_interval", str(max(3600, int(request.interval))))
+    if request.upload_keep_hours is not None:
+        SettingsModel.set("cleanup_upload_keep_hours",
+                          str(max(1, min(24 * 30, int(request.upload_keep_hours)))))
+    if request.log_max_mb is not None:
+        SettingsModel.set("cleanup_log_max_mb",
+                          str(max(1, min(1024, int(request.log_max_mb)))))
+    if request.cloud_tmp is not None:
+        SettingsModel.set("cleanup_cloud_tmp", "1" if request.cloud_tmp else "0")
+    import storage_cleanup_service
+    import asyncio as _aio
+    info = await _aio.to_thread(storage_cleanup_service.info, _cleanup_client())
+    return {"success": True, "data": {"message": "已保存", "info": info}}
+
+
+# ============ 播放直链缓存 ============
+
+class PlayCacheRequest(BaseModel):
+    enabled: Optional[bool] = None
+    clear: Optional[bool] = None
+
+
+@app.get("/api/play/cache")
+async def get_play_cache():
+    """直链缓存现状：命中/合并次数、条目数（多人同播防风控的效果指标）。"""
+    from play_service import cache_info
+    return {"success": True, "data": cache_info()}
+
+
+@app.post("/api/play/cache")
+async def set_play_cache(request: PlayCacheRequest):
+    """开关直链缓存 / 清空缓存。"""
+    from play_service import _cache_clear
+    if request.enabled is not None:
+        SettingsModel.set("play_cache_enabled", "1" if request.enabled else "0")
+    if request.clear:
+        _cache_clear()
+    return {"success": True, "data": {"message": "已保存"}}
 
 
 @app.post("/api/media/{media_id}/identify")
@@ -1203,6 +1903,8 @@ async def dav_connections_browse(conn_id: int, request: dict):
     client = WebDAVClient(conn["url"], conn.get("username") or "", conn.get("password") or "")
     try:
         return {"success": True, "data": {"path": path, "items": client.list_dir(path)}}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1222,6 +1924,8 @@ async def dav_connections_download(conn_id: int, path: str):
             media_type=upstream.headers.get("content-type", "application/octet-stream"),
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=502, detail=str(e))
 
@@ -1239,6 +1943,7 @@ async def get_stats():
         completed = ShareLinkModel.count(status="completed")
         failed = ShareLinkModel.count(status="failed")
 
+        # 媒体入库一律按「作品数」口径：一部剧不管多少集、电影多个源，都算 1。
         return {
             "success": True,
             "data": {
@@ -1248,12 +1953,17 @@ async def get_stats():
                 "shared": shared,
                 "completed": completed,
                 "failed": failed,
-                "media_movie": MediaModel.count("movie"),
-                "media_tv": MediaModel.count("tv"),
-                "media_total": MediaModel.count(),
-                "media_counts": {c: MediaModel.count(c) for c in category_rules.ALL_CATEGORIES},
+                "media_movie": MediaModel.count_works("movie"),
+                "media_tv": MediaModel.count_works("tv"),
+                "media_total": MediaModel.count_works(),
+                "media_episodes": MediaModel.count_episodes(),
+                "media_rows": MediaModel.count(),
+                "media_counts": {c: MediaModel.count_works(c) for c in category_rules.ALL_CATEGORIES},
+                "media_episode_counts": {c: MediaModel.count_episodes(c) for c in category_rules.ALL_CATEGORIES},
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1277,6 +1987,8 @@ async def cleanup_violations(req: CleanupRequest):
         )
         return {"success": True, "data": {"task_id": task_id,
                 "message": ("预演扫描已启动" if req.dry_run else "违规清理已启动")}}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1290,6 +2002,8 @@ async def list_my_shares(offset: int = 0, limit: int = 100):
             raise HTTPException(status_code=400, detail="请先登录115账号")
         r = client.list_my_shares(offset=offset, limit=limit)
         return {"success": True, "data": r}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1343,6 +2057,8 @@ async def get_pansou_config():
     """查询盘搜监控配置与运行状态。"""
     try:
         return {"success": True, "data": pansou_service.get_status()}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1463,6 +2179,8 @@ async def get_pansou_results():
             "results": pansou_service.get_results(),
             "status": pansou_service.get_status(),
         }}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1541,6 +2259,8 @@ async def library_organize(req: LibraryOrganizeRequest):
                 "delete_after": delete_after}}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 if __name__ == "__main__":

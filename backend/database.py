@@ -4,12 +4,26 @@
 import sqlite3
 import json
 import hashlib
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from contextlib import contextmanager
 
 from config import DB_PATH
+
+# 视频扩展名：source_name 落库时去扩展名（弹窗「原文件」只展示文件名主体，
+# 带 .mp4 对用户无意义；真正的原文件 path 另有字段，不受影响）。
+# 只剥已知视频扩展名——避免把 `…S01E01.2160p` 这类无扩展名的尾部规格当后缀剥掉。
+_MEDIA_EXT_RE = re.compile(
+    r"\.(?:mp4|mkv|avi|ts|m2ts|mov|wmv|flv|iso|rmvb|webm|mpg|mpeg|strm)$", re.I)
+
+
+def _strip_media_ext(name: Optional[str]) -> Optional[str]:
+    if not name:
+        return name
+    m = _MEDIA_EXT_RE.search(name.strip())
+    return name.strip()[:m.start()] if m else name.strip()
 
 
 def file_fingerprint(file_name: str, file_size: Any) -> str:
@@ -127,6 +141,9 @@ def init_db():
         for ddl in (
             "ALTER TABLE media_items ADD COLUMN version INTEGER DEFAULT 1",
             "ALTER TABLE media_items ADD COLUMN quality TEXT",
+            # 单条媒体的播放来源覆盖：'' / 'auto' / 'original' / 'mine'
+            # 空串或 auto = 跟随全局 settings.play_source
+            "ALTER TABLE media_items ADD COLUMN play_source TEXT DEFAULT ''",
         ):
             try:
                 conn.execute(ddl)
@@ -149,6 +166,93 @@ def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        # AI 助手会话与计划表（会话历史 + 两段式确认的计划单）
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                intent TEXT,
+                plan_id INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ai_chat_plans (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                user_message TEXT,
+                reply TEXT,
+                intent TEXT,
+                plan_json TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_msg_session ON ai_chat_messages(session_id, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_ai_plan_session ON ai_chat_plans(session_id, id)")
+        except sqlite3.OperationalError:
+            pass
+
+        # 追剧日历：每条记录 = 一部作品的一季
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS drama_follows (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tmdb_id TEXT,
+                title TEXT NOT NULL,
+                year INTEGER,
+                season INTEGER DEFAULT 1,
+                category TEXT DEFAULT 'tv',
+                poster_url TEXT,
+                overview TEXT,
+                update_weekday INTEGER,
+                update_time TEXT DEFAULT '20:00',
+                total_episodes INTEGER,
+                current_episode INTEGER DEFAULT 0,
+                next_air_date TEXT,
+                status TEXT DEFAULT 'active',
+                next_check_at TEXT,
+                last_check_at TEXT,
+                last_result TEXT,
+                last_found_episode INTEGER,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_drama_status "
+                         "ON drama_follows(status, next_check_at)")
+        except sqlite3.OperationalError:
+            pass
+
+        # 播放历史：一条媒体条目一行（media_id 唯一），记录看到第几秒
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS play_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                media_id INTEGER NOT NULL UNIQUE,
+                work_key TEXT,
+                work_name TEXT,
+                work_category TEXT,
+                work_year INTEGER,
+                tmdb_id TEXT,
+                poster_url TEXT,
+                season INTEGER,
+                episode INTEGER,
+                position_sec REAL DEFAULT 0,
+                duration_sec REAL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_play_work "
+                         "ON play_history(work_key, updated_at)")
+        except sqlite3.OperationalError:
+            pass
 
 
 @contextmanager
@@ -390,6 +494,22 @@ class ShareLinkModel:
             return {r[0] for r in rows}
 
     @staticmethod
+    def get_share_codes_by_source(notes_prefix: str) -> set:
+        """按 notes 前缀取出所有**来源**分享码（share_code 列）。
+
+        盘搜自动监控用它整批判断「哪些盘搜候选已经处理过」。必须在截断候选
+        之前过滤：只靠 process_pansou_share 里逐条查，最新 N 条全被处理过时
+        后面没处理过的老候选永远轮不到（实测 2026-12-02 卡了 9 小时）。
+        """
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT share_code FROM share_links "
+                "WHERE notes LIKE ? AND share_code IS NOT NULL AND share_code <> ''",
+                (notes_prefix + "%",)
+            ).fetchall()
+            return {r[0] for r in rows}
+
+    @staticmethod
     def get_share_codes_with_saved_file() -> set:
         """取出「文件仍在自己网盘里」的记录的 my_share_code。
 
@@ -554,7 +674,8 @@ class MediaModel:
                         "source_name=IFNULL(?, source_name)", "strm_path=IFNULL(?, strm_path)",
                         "strm_name=IFNULL(?, strm_name)", "file_size=IFNULL(?, file_size)",
                         "identify_source=?", "in_library=1", "updated_at=CURRENT_TIMESTAMP"]
-                vals = [source_name, year, source_link_id, source_name, strm_path,
+                vals = [_strip_media_ext(source_name), year, source_link_id,
+                        _strip_media_ext(source_name), strm_path,
                         strm_name, file_size, identify_source]
                 if poster_url:
                     sets.append("poster_url=?"); vals.append(poster_url)
@@ -575,8 +696,9 @@ class MediaModel:
                  source_name, strm_path, strm_name, file_size, identify_source,
                  poster_url, overview, rating, tmdb_id, version, quality)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-            """, (name, source_name, year, category, season, episode, source_link_id,
-                  source_name, strm_path, strm_name, file_size, identify_source,
+            """, (name, _strip_media_ext(source_name), year, category, season, episode,
+                  source_link_id, _strip_media_ext(source_name), strm_path, strm_name,
+                  file_size, identify_source,
                   poster_url or "", overview or "", rating or 0, tmdb_id or "",
                   int(version or 1), quality or ""))
             return cur.lastrowid
@@ -612,13 +734,67 @@ class MediaModel:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     @staticmethod
+    def list_distinct_names(category: Optional[str] = None,
+                            limit: int = 5000) -> List[Dict[str, Any]]:
+        """去重作品名清单（媒体库搜索无结果时的相近推荐用）。
+
+        返回 name/category/tmdb_id/year/poster_url 以及该名字的入库行数与最大 id
+        （同名的多行视为同一作品，取任意一行为代表）。
+        """
+        sql = ("SELECT name, category, tmdb_id, year, poster_url, "
+               "COUNT(*) AS episode_rows, MAX(id) AS max_id "
+               "FROM media_items WHERE IFNULL(name,'') <> ''")
+        params: List[Any] = []
+        if category:
+            sql += " AND category=?"
+            params.append(category)
+        sql += " GROUP BY name LIMIT ?"
+        params.append(limit)
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    @staticmethod
     def count(category: Optional[str] = None) -> int:
+        """条目数（一集/一个源算一条）。统计面板请用 count_works。"""
         with get_db() as conn:
             if category:
                 row = conn.execute("SELECT COUNT(*) c FROM media_items WHERE category=?", (category,)).fetchone()
             else:
                 row = conn.execute("SELECT COUNT(*) c FROM media_items").fetchone()
             return row["c"]
+
+    # 作品聚合键（与前端 groupedMedia 保持一致）：
+    #   分集型分类按 tmdb_id（缺省剧名）聚成一部作品；
+    #   电影按 tmdb_id（缺省剧名+年份）聚合，多源算一部。
+    _WORK_KEY_SQL = (
+        "CASE WHEN category IN ('tv','variety','anime','cartoon','doc') "
+        "THEN 'ep-' || IFNULL(NULLIF(tmdb_id,''), 'name:' || IFNULL(name,'')) "
+        "ELSE 'mv-' || IFNULL(NULLIF(tmdb_id,''), 'name:' || IFNULL(name,'') || "
+        "CASE WHEN IFNULL(year,0) <> 0 THEN '|' || CAST(year AS TEXT) ELSE '' END) END"
+    )
+
+    @staticmethod
+    def count_works(category: Optional[str] = None) -> int:
+        """作品数（一部剧算一条，不管多少集；电影多个源算一条）。"""
+        with get_db() as conn:
+            sql = f"SELECT COUNT(DISTINCT {MediaModel._WORK_KEY_SQL}) c FROM media_items"
+            params: List[Any] = []
+            if category:
+                sql += " WHERE category=?"
+                params.append(category)
+            return conn.execute(sql, params).fetchone()["c"]
+
+    @staticmethod
+    def count_episodes(category: Optional[str] = None) -> int:
+        """集数（分集作品的实际集数；电影按源数算）。"""
+        with get_db() as conn:
+            sql = ("SELECT COUNT(*) c FROM media_items "
+                   "WHERE IFNULL(episode,0) > 0")
+            params: List[Any] = []
+            if category:
+                sql += " AND category=?"
+                params.append(category)
+            return conn.execute(sql, params).fetchone()["c"]
 
     @staticmethod
     def update(id: int, name: Optional[str] = None, year: Optional[int] = None,
@@ -629,7 +805,8 @@ class MediaModel:
                poster_url: Optional[str] = None, overview: Optional[str] = None,
                rating: Optional[float] = None, tmdb_id: Optional[str] = None,
                original_name: Optional[str] = None, file_size: Optional[int] = None,
-               source_name: Optional[str] = None, quality: Optional[str] = None):
+               source_name: Optional[str] = None, quality: Optional[str] = None,
+               play_source: Optional[str] = None):
         updates, values = [], []
         for col, val in (("name", name), ("year", year), ("category", category),
                          ("season", season), ("episode", episode), ("strm_path", strm_path),
@@ -638,7 +815,8 @@ class MediaModel:
                          ("poster_url", poster_url), ("overview", overview),
                          ("rating", rating), ("tmdb_id", tmdb_id),
                          ("original_name", original_name), ("file_size", file_size),
-                         ("source_name", source_name), ("quality", quality)):
+                         ("source_name", _strip_media_ext(source_name)),
+                         ("quality", quality), ("play_source", play_source)):
             if val is not None:
                 updates.append(f"{col}=?")
                 values.append(val)
@@ -675,9 +853,179 @@ class MediaModel:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
     @staticmethod
+    def list_by_work_key(work_key: str) -> List[Dict[str, Any]]:
+        """按作品聚合键查该作品全部条目（供播放历史点封面拉分集列表）。"""
+        if not work_key:
+            return []
+        sql = (f"SELECT * FROM media_items WHERE ({MediaModel._WORK_KEY_SQL}) = ?"
+               " ORDER BY IFNULL(season,0) ASC, IFNULL(episode,0) ASC,"
+               " IFNULL(version,1) ASC, file_size DESC")
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, (work_key,)).fetchall()]
+
+    @staticmethod
     def delete(id: int):
         with get_db() as conn:
             conn.execute("DELETE FROM media_items WHERE id=?", (id,))
+
+
+class PlayHistoryModel:
+    """播放历史：一条媒体条目一行，记录看到第几秒。"""
+
+    @staticmethod
+    def get_by_media(media_id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM play_history WHERE media_id=?",
+                               (media_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list_recent(limit: int = 500) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM play_history ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (limit,)).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def upsert(media_id: int, work_key: str, work_name: str = "",
+               work_category: str = "", work_year: Optional[int] = None,
+               tmdb_id: str = "", poster_url: str = "",
+               season: Optional[int] = None, episode: Optional[int] = None,
+               position_sec: float = 0, duration_sec: float = 0):
+        with get_db() as conn:
+            exists = conn.execute(
+                "SELECT id FROM play_history WHERE media_id=?", (media_id,)).fetchone()
+            if exists:
+                # ⚠️ CURRENT_TIMESTAMP 是 UTC，会差 8 小时；历史页直接展示时间，用本地时间
+                conn.execute(
+                    "UPDATE play_history SET work_key=?, work_name=?, work_category=?,"
+                    " work_year=?, tmdb_id=?, poster_url=?, season=?, episode=?,"
+                    " position_sec=?, duration_sec=?, updated_at=datetime('now','localtime')"
+                    " WHERE media_id=?",
+                    (work_key, work_name, work_category, work_year, tmdb_id,
+                     poster_url, season, episode, position_sec, duration_sec, media_id))
+            else:
+                conn.execute(
+                    "INSERT INTO play_history (media_id, work_key, work_name,"
+                    " work_category, work_year, tmdb_id, poster_url, season, episode,"
+                    " position_sec, duration_sec, updated_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,datetime('now','localtime'))",
+                    (media_id, work_key, work_name, work_category, work_year,
+                     tmdb_id, poster_url, season, episode, position_sec, duration_sec))
+
+    @staticmethod
+    def delete_by_media(media_id: int):
+        with get_db() as conn:
+            conn.execute("DELETE FROM play_history WHERE media_id=?", (media_id,))
+
+    @staticmethod
+    def delete_by_work(work_key: str):
+        with get_db() as conn:
+            conn.execute("DELETE FROM play_history WHERE work_key=?", (work_key,))
+
+    @staticmethod
+    def clear_all():
+        with get_db() as conn:
+            conn.execute("DELETE FROM play_history")
+
+
+class DramaModel:
+    """追剧日历：每条记录 = 一部作品的一季。"""
+
+    # 允许更新的列白名单（其余字段一律忽略）
+    _UPDATABLE = (
+        "tmdb_id", "title", "year", "season", "category", "poster_url", "overview",
+        "update_weekday", "update_time", "total_episodes", "current_episode",
+        "next_air_date", "status", "next_check_at", "last_check_at",
+        "last_result", "last_found_episode",
+    )
+
+    @staticmethod
+    def create(tmdb_id: Optional[str] = None, title: str = "",
+               year: Optional[int] = None, season: int = 1,
+               category: str = "tv", poster_url: Optional[str] = None,
+               overview: Optional[str] = None,
+               update_weekday: Optional[int] = None, update_time: str = "20:00",
+               total_episodes: Optional[int] = None,
+               next_air_date: Optional[str] = None, status: str = "active",
+               next_check_at: Optional[str] = None) -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO drama_follows (tmdb_id, title, year, season, category,"
+                " poster_url, overview, update_weekday, update_time, total_episodes,"
+                " next_air_date, status, next_check_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (tmdb_id or None, title, year, season, category, poster_url or None,
+                 overview or None, update_weekday, update_time or "20:00",
+                 total_episodes, next_air_date or None, status, next_check_at))
+            return cur.lastrowid
+
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM drama_follows WHERE id=?", (id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list_all(status: Optional[str] = None) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM drama_follows"
+        args: List[Any] = []
+        if status:
+            sql += " WHERE status=?"
+            args.append(status)
+        sql += " ORDER BY id DESC"
+        with get_db() as conn:
+            return [dict(r) for r in conn.execute(sql, args).fetchall()]
+
+    @staticmethod
+    def list_due(now_text: str) -> List[Dict[str, Any]]:
+        """到点该检查的追剧（next_check_at 为空视为立即到期）。"""
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM drama_follows WHERE status='active' "
+                "AND (next_check_at IS NULL OR next_check_at = '' OR next_check_at <= ?) "
+                "ORDER BY IFNULL(next_check_at,'') ASC, id ASC", (now_text,)).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def find_by_title(title: str) -> Optional[Dict[str, Any]]:
+        t = (title or "").strip()
+        if not t:
+            return None
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM drama_follows WHERE title=? ORDER BY id DESC LIMIT 1",
+                (t,)).fetchone()
+            if row:
+                return dict(row)
+            rows = conn.execute("SELECT * FROM drama_follows ORDER BY id DESC").fetchall()
+        for r in rows:
+            rt = (r["title"] or "").strip()
+            if rt and (rt in t or t in rt):
+                return dict(r)
+        return None
+
+    @staticmethod
+    def update(id: int, **fields) -> None:
+        # 显式传入 None = 把该列清空（如 TMDB 不再有后续集时要清 next_air_date），
+        # 只有「没传这个 key」才表示不改。
+        updates, values = [], []
+        for col in DramaModel._UPDATABLE:
+            if col in fields:
+                updates.append(f"{col}=?")
+                values.append(fields[col])
+        if not updates:
+            return
+        updates.append("updated_at=CURRENT_TIMESTAMP")
+        values.append(id)
+        with get_db() as conn:
+            conn.execute(f"UPDATE drama_follows SET {', '.join(updates)} WHERE id=?", values)
+
+    @staticmethod
+    def delete(id: int) -> None:
+        with get_db() as conn:
+            conn.execute("DELETE FROM drama_follows WHERE id=?", (id,))
 
 
 class WebDAVConnectionModel:
@@ -720,3 +1068,94 @@ class WebDAVConnectionModel:
     def delete(id: int):
         with get_db() as conn:
             conn.execute("DELETE FROM webdav_connections WHERE id=?", (id,))
+
+
+class AiChatMessageModel:
+    """AI 助手会话消息（一条 user 或一条 assistant）。"""
+
+    @staticmethod
+    def create(session_id: str, role: str, content: str,
+               intent: Optional[str] = None, plan_id: Optional[int] = None) -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO ai_chat_messages (session_id, role, content, intent, plan_id) "
+                "VALUES (?,?,?,?,?)",
+                (session_id, role, content or "", intent, plan_id))
+            return cur.lastrowid
+
+    @staticmethod
+    def list_by_session(session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        """取该会话最近的消息（按 id 正序）。"""
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ai_chat_messages WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, limit)).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    @staticmethod
+    def clear_session(session_id: str):
+        with get_db() as conn:
+            conn.execute("DELETE FROM ai_chat_messages WHERE session_id=?", (session_id,))
+
+
+class AiChatPlanModel:
+    """AI 助手的待确认计划（破坏性操作两段式）。"""
+
+    @staticmethod
+    def create(session_id: str, user_message: str, reply: str,
+               intent: str, plan_json: str) -> int:
+        with get_db() as conn:
+            cur = conn.execute(
+                "INSERT INTO ai_chat_plans (session_id, user_message, reply, intent, plan_json) "
+                "VALUES (?,?,?,?,?)",
+                (session_id, user_message or "", reply or "", intent, plan_json))
+            return cur.lastrowid
+
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM ai_chat_plans WHERE id=?", (id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def get_pending(session_id: str) -> Optional[Dict[str, Any]]:
+        """该会话最新的待确认计划（同一会话只保留一个待确认）。"""
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM ai_chat_plans WHERE session_id=? AND status='pending' "
+                "ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list_by_session(session_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM ai_chat_plans WHERE session_id=? ORDER BY id DESC LIMIT ?",
+                (session_id, limit)).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def update_status(id: int, status: str, reply: Optional[str] = None):
+        updates = ["status=?", "updated_at=CURRENT_TIMESTAMP"]
+        values: List[Any] = [status]
+        if reply is not None:
+            updates.insert(1, "reply=?")
+            values.append(reply)
+        values.append(id)
+        with get_db() as conn:
+            conn.execute(f"UPDATE ai_chat_plans SET {', '.join(updates)} WHERE id=?", values)
+
+    @staticmethod
+    def reject_pending(session_id: str) -> int:
+        """把该会话所有待确认计划标为已取消（新建计划时调用，保证只有一个 pending）。"""
+        with get_db() as conn:
+            cur = conn.execute(
+                "UPDATE ai_chat_plans SET status='rejected', updated_at=CURRENT_TIMESTAMP "
+                "WHERE session_id=? AND status='pending'", (session_id,))
+            return cur.rowcount
+
+    @staticmethod
+    def clear_session(session_id: str):
+        with get_db() as conn:
+            conn.execute("DELETE FROM ai_chat_plans WHERE session_id=?", (session_id,))
+

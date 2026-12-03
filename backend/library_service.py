@@ -206,15 +206,24 @@ async def identify_file(client: P115Client, name: str,
     """
     base = regex_parse(name, fallback_title=parent_name)
     quality = _extract_quality(name, parent_name or "")
-    # 猜不出真实标题 → 不硬凑作品名（否则生成 "S01E01 (Unknown)" 这种空壳作品文件夹）
-    if not base.get("title"):
+    # 猜不出真实标题 → 不硬凑作品名（否则生成 "S01E01 (Unknown)" 这种空壳作品文件夹）。
+    # 例外：文件名自带 TMDB 标注（`(tmdbid=106449)`）时身份已确定，不靠标题也能入库。
+    hinted_id = str(base.get("tmdb_id") or "").strip()
+    if not base.get("title") and not hinted_id:
         return None
-    # TMDB 取中文名/年份
+    # TMDB 取中文名/年份：有 id 标注就直接按 id 取详情（标题匹配对中文短名极不可靠，
+    # 实测「凡人修仙传(2020)(tmdbid=106449).S01E201…」按标题搜不到 → 整组被丢弃）
     tmdb = None
     if tmdb_service.tmdb_enabled():
         ckey = f"{base['title']}|{base.get('year') or ''}|{base.get('category') or ''}"
+        if hinted_id:
+            ckey = f"id:{hinted_id}"
         if tmdb_cache is not None and ckey in tmdb_cache:
             tmdb = tmdb_cache[ckey]
+        elif hinted_id:
+            tmdb = await tmdb_service.detail_by_id(hinted_id, base.get("category") or "")
+            if tmdb_cache is not None:
+                tmdb_cache[ckey] = tmdb
         else:
             tmdb = await tmdb_service.scrape(base["title"], base.get("year"), base.get("category"))
             if tmdb_cache is not None:
@@ -239,6 +248,10 @@ async def identify_file(client: P115Client, name: str,
         category = base["category"]
         season = base.get("season")
         episode = base.get("episode")
+    if not title and hinted_id:
+        # 有 id 标注但 TMDB 查详情失败：标题退回父目录名/原解析，身份仍用标注 id，
+        # 不因为一次刮削失败把整部作品丢掉。
+        title = base.get("title") or (parent_name or "").strip()
     if not title:
         return None
     return {
@@ -248,7 +261,7 @@ async def identify_file(client: P115Client, name: str,
         "season": season,
         "episode": episode,
         "quality": quality,
-        "tmdb_id": (tmdb or {}).get("tmdb_id"),
+        "tmdb_id": (tmdb or {}).get("tmdb_id") or hinted_id or None,
         "poster_url": (tmdb or {}).get("poster_url") or "",
         "overview": (tmdb or {}).get("overview") or "",
         "rating": (tmdb or {}).get("rating") or 0,
@@ -678,7 +691,7 @@ def _register_files_and_strm(share_code: str, share_link: str, receive_code: str
                     "season": base.get("season"),
                     "episode": base.get("episode"),
                     "quality": _extract_quality(name),
-                    "tmdb_id": group_info.get("tmdb_id"),
+                    "tmdb_id": group_info.get("tmdb_id") or base.get("tmdb_id"),
                 }
                 no_info += 1
         if not info:

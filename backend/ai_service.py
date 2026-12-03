@@ -9,6 +9,7 @@ AI 识别分类改名服务。
     电影:  Title (Year).ext
     剧集:  Title (Year) S01E01.ext
 """
+import asyncio
 import json
 import re
 import logging
@@ -26,41 +27,125 @@ VIDEO_EXT = ".mp4 .mkv .avi .ts .m2ts .mov .wmv .flv .iso .strm".split()
 # ---------- 正则兜底解析 ----------
 
 _TV_PATTERNS = [
-    # S01E01 / s1e1（允许出现在文件名开头，如 "S01E06.mkv"）
-    (re.compile(r"(?:^|[\.\s_\-\[])S(\d{1,2})E(\d{1,3})[\.\s_\-\]]?", re.I), "se"),
-    (re.compile(r"(?:^|[\.\s_\-\[])S(\d{1,2})\.?E(\d{1,3})", re.I), "se"),
+    # S01E01 / s1e1（允许出现在文件名开头，如 "S01E06.mkv"；也允许 `(S01E01)` 包着）
+    # 集号允许 4 位：长篇动画常见 `S22E1089`（海贼王/柯南 1000+ 集），
+    # 限 1~3 位会截成 E108、E112 入库（实测海贼王整包分享集号全错位）。
+    (re.compile(r"(?:^|[\.\s_\-\[\(（【])S(\d{1,2})E(\d{1,4})[\.\s_\-\]\)）】]?", re.I), "se"),
+    (re.compile(r"(?:^|[\.\s_\-\[\(（【])S(\d{1,2})\.?E(\d{1,4})", re.I), "se"),
     # EP01 / E01
-    (re.compile(r"(?:^|[\.\s_\-\[])(?:EP?)(\d{1,3})[\.\s_\-\]]?", re.I), "ep"),
-    # 第X季第Y集 / 第Y集
-    (re.compile(r"第\s*(\d{1,2})\s*季.*?第\s*(\d{1,4})\s*[集话話]"), "cn_se"),
-    (re.compile(r"第\s*(\d{1,4})\s*[集话話]"), "cn_ep"),
+    (re.compile(r"(?:^|[\.\s_\-\[\(（【])(?:EP?)(\d{1,4})[\.\s_\-\]\)）】]?", re.I), "ep"),
+    # 第X季第Y集 / 第Y集（综艺用「期」，纪录片也用「集」）
+    (re.compile(r"第\s*(\d{1,2})\s*季.*?第\s*(\d{1,4})\s*[集话話期]"), "cn_se"),
+    (re.compile(r"第\s*(\d{1,4})\s*[集话話期]"), "cn_ep"),
     (re.compile(r"(\d{1,2})x(\d{1,3})[\.\s\-]", re.I), "x_se"),
 ]
 _YEAR_RE = re.compile(r"[\.\(\uFF08\s\[]((?:19|20)\d{2})[\.\)\uFF09\s\]]?")
 _TITLE_NOISE = re.compile(
-    r"[\.\s_\-\[](?:4K|2160p|1080p|720p|480p|SDR|HDR|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
+    r"[\.\s_\-\[](?:4K|2160p|1080[pi]|720[pi]|480[pi]|60fps|SDR|HDR|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
     r"HDTV|DVDRip|REMUX|Ultra\s*HD|UHD|原盘|洗码|DoVi|H\.?26[45]|HEVC|AVC|x26[45]|"
-    r"AAC|FLAC|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|HDR(?:10\+)?|"
+    r"AAC|FLAC|DTS(?:-HD)?(?:\s*\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|HDR(?:10\+)?|"
     r"CAMRip|HDCAM|HDTS|DVTS|TELESYNC|WORKPRINT|SCREENER)"
     r"[\.\s_\-\]]*",
     re.I,
 )
 # 尾部残留技术标记（循环剥离，处理 "... 2160p 10bit HDR" 这类连续情况）
 _NOISE_TAIL = re.compile(
-    r"\s*(?:4K|2160p|1080p|720p|480p|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
+    r"\s*(?:4K|2160p|1080[pi]|720[pi]|480[pi]|60fps|BluRay|BDRip|WEB-?DL|WEB\s*REPACK|REPACK|"
     r"HDTV|DVDRip|WEBRip|REMUX|Ultra\s*HD|UHD|原盘|洗码|DoVi|H\.?26[45]|HEVC|AVC|"
-    r"x26[45]|AAC|FLAC|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|"
+    r"x26[45]|AAC|FLAC|DTS(?:-HD)?(?:\s*\.?MA)?|TrueHD|Atmos|DDP?5?\.?1|10\s*bit|"
     r"HDR(?:10\+)?|CAMRip|HDCAM|HDTS|DVTS|TELESYNC|WORKPRINT|SCREENER|CAM|TELE|TS|"
     r"国粤双语|国语|国配|简繁|特效字幕|内嵌|无水印|无广告)\s*$",
     re.I,
 )
 _EMPTY_BRACKETS = re.compile(r"[\(\[]\s*[\)\]]")
+# 文件名里自带的 TMDB 身份标注：`(tmdbid=106449)` / `{tmdb-60192}` / `[tmdb=60192]`。
+# 盘搜资源常把 tmdb id 写进文件名，这是比标题匹配可靠得多的身份依据；
+# 但此前没解析，`(tmdbid=106449)` 反被当成标题的一部分，导致 TMDB 刮削匹配失败。
+_TMDB_ID_RE = re.compile(
+    r"[\(\{\[（【]?\s*tmdb(?:[\s_\-]?id)?\s*[=:：\-]?\s*(\d{1,9})\s*[\)\}\]）】]?",
+    re.I,
+)
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+# 纯播出日期串（`2025.06.28` / `2025-06-28` / `20250628` / `2025 06 28`）。
+# 综艺/直播资源常把播出日期拼在标题前，必须剥掉再识别；只认「年-月-日」三段
+# （月 1-12、日 1-31）且前后不紧邻数字 —— 《银翼杀手 2049》《2001太空漫游》
+# 这类片名里的数字不会被误剥。
+_DATE_RE = re.compile(
+    r"(?<!\d)(?:19|20)\d{2}[\.\-_ ]?(?:1[0-2]|0?[1-9])[\.\-_ ]?"
+    r"(?:3[01]|[12]\d|0?[1-9])(?!\d)")
+# 纯季目录名（分享里常见 `海贼王1999/S01/001.mkv` 这种结构）：
+# 遇到它说明文件名里的数字是集号，父目录也不是片名。
+# `Season 09（更新中）` 这类带后缀的也要算季目录 —— 否则兜底成剧名
+# （实测非正式会谈整包分享入库两集名字叫「Season 09（更新中）」）。
+_SEASON_DIR_RE = re.compile(
+    r"(?:s\d{1,2}|season(?:\s*\d{1,2}(?:\.\d+)?)?|第\s*\d{1,2}\s*季|specials?)"
+    r"(?:\s*[\.\-—（(].*)?$", re.I)
+# 发布规格目录名（`GANTZ 2004 S01 BluRay REMUX 1080i AVC DTS-HD MA 2.0`）：
+# 这类目录是 release 文件夹，不是片名，识别时跳过它往上一层找。
+_TECH_DIR_RE = re.compile(
+    r"(?i)(?:^|[\.\s_\-\[\]()])(?:2160[pi]|1080[pi]|720[pi]|480[pi]|4k|uhd|bluray|bdrip|"
+    r"web-?dl|webrip|remux|hevc|avc|x26[45]|10bit|hdr|dovi|dts|truehd|atmos|ddp?5?\.1|"
+    r"60fps)(?:[\.\s_\-\[\]()]|$)")
+# 分部/期号占位块：`[P20]`、`[P08]`、`[E01]`、`[Part2]`、`[S13P15A]`。盘搜综艺分享
+# 常把上部/下部编号写在方括号里，不是片名（实测 [P20]第8期… 入库 100+ 条
+# 各自成「P20」「P21」…作品；[P08] 还被 TMDB 匹配到《凶銃ルガーP08》）。
+_PLACEHOLDER_BLOCK_RE = re.compile(
+    r"^(?:(?:p|e|ep|part)\s*\d{1,3}|s\d{1,2}p\d{1,3}[a-z]?|\d{1,3}[a-z]?)$", re.I)
+# 「合集 1-4」「1-4集」这类多集合包文件名：一个视频文件装多集，
+# 集号取区间起点（入库为一个条目，播放时能听/看到开头几集），
+# 标题截到「合集」之前 —— 否则整串 `｜ 集名1 & 集名2 & ...` 会被当成片名，
+# 实测熊出没整包分享生成 13 部名字一长串的假「电影」。
+_EP_RANGE_RE = re.compile(
+    r"[\.\s_\-｜|]*(?:合集|全集)?\s*(\d{1,4})\s*[-~—至到]\s*(\d{1,4})\s*[集话話]?")
 # 发布信息类中文关键词（出现在方括号里说明是字幕组/压制信息，不是片名）
 _RELEASE_CN_RE = re.compile(
     r"简繁|特效|字幕|内嵌|中字|压制|修复|收藏版|版本|字幕组|国语|粤语|配音|"
     r"无水印|无广告|蓝光|高清|片源|碟片|合集|打包|重制|加长版|原盘|洗码|修正|外挂"
 )
+
+
+def _is_placeholder_title(t: str) -> bool:
+    """标题是否是季号/分部号占位（`Season 02` / `P20` / `S13P15A` / `第3季`）。
+
+    这些不是作品名，出现在标题位置说明真实片名不在这段文本里，
+    应继续往父目录链上层找。
+    """
+    s = (t or "").strip()
+    if not s:
+        return True
+    if _PLACEHOLDER_BLOCK_RE.match(s):
+        return True
+    if _SEASON_DIR_RE.match(s):
+        return True
+    return False
+
+
+def pick_work_dir(names: List[str]) -> str:
+    """从「父目录名链（近→远）」里找第一个能当作品名的目录。
+
+    - 跳过季目录（`Season 02` / `S01` / `第3季`）
+    - 跳过发布规格目录（`GANTZ 2004 S01 BluRay REMUX 1080i AVC DTS-HD MA 2.0`）
+    - 跳过占位目录（`P20` / `S13P15A`）
+    - 跳过清洗后为空或纯数字的目录
+
+    找不到返回空串。盘搜探查要按此从最近一层往上爬：
+    实测 `非正式会谈/Season 09（更新中）/[P20]第8期….mp4` 与
+    `杀戮都市 (2004)/GANTZ 2004 S01 BluRay REMUX…/S01E01 ….mkv`
+    必须爬到第二层才拿到真片名。
+    """
+    for raw in names or []:
+        n = (raw or "").strip()
+        if not n:
+            continue
+        if _SEASON_DIR_RE.match(n) or _TECH_DIR_RE.search(n):
+            continue
+        c = _clean_title(n)
+        if not c or re.fullmatch(r"\d+", c):
+            continue
+        if _is_placeholder_title(c):
+            continue
+        return n
+    return ""
 
 
 def _split_bracket_blocks(text: str) -> Tuple[str, List[str]]:
@@ -81,7 +166,11 @@ def _split_bracket_blocks(text: str) -> Tuple[str, List[str]]:
         elif depth == 0:
             out.append(c)
     if depth > 0 and start >= 0:
-        out.append(text[start:])
+        # 尾部方括号没闭合：把括号内剩余内容也当成一个块。
+        # 否则截断名 `...[Dolby Vision HDR10 DTS-HDMA 5.1.iso` 剥完反而剩下
+        # "Dolby Vision ..." 当标题，已闭合块里的真正片名被丢掉
+        # （实测 id=614 以「Dolby Vision 10」入库，真实片名是天书奇谭）。
+        blocks.append(text[start + 1:])
     return "".join(out), blocks
 
 
@@ -100,6 +189,9 @@ def _bracket_candidates(blocks: List[str]) -> List[str]:
             continue
         if _RELEASE_CN_RE.search(head):
             continue
+        # 纯编号块（[P20]/[E01]/[Part2]/[S13P15A]）是分部/期号，不是片名
+        if _PLACEHOLDER_BLOCK_RE.match(head):
+            continue
         if not re.search(r"[A-Za-z\u4e00-\u9fff]", head):
             continue
         cands.append(head)
@@ -111,11 +203,26 @@ def _clean_title(text: str, year: Optional[int] = None) -> str:
     t = text
     # 去零宽/方向控制字符（文件名里常有 U+200E 左到右标记）
     t = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", t)
+    # 剥纯播出日期串（`2025.06.28-加餐` / `2025-06-28`）：
+    # 综艺/直播资源常把播出日期拼在标题前，不剥会入库成「2025 06 28-加餐」。
+    t = _DATE_RE.sub(" ", t)
     # 去技术标记、去季集标记、分隔符转空格
     t = _TITLE_NOISE.sub(" ", t)
     t = re.sub(
-        r"[\.\s_\-\[]*(?:S\d{1,2}E?\d{0,3}|EP?\d{1,3}|第\d{1,2}季|第\d{1,4}[集话話])[\.\s_\-\]]*",
+        r"[\.\s_\-\[]*(?:S\d{1,2}E?\d{0,4}|EP?\d{1,4}|第\d{1,2}季|第\d{1,4}[集话話期])[\.\s_\-\]]*",
         " ", t, flags=re.I)
+    # 上下期标注（`第2期（上）` 剥掉期号后剩「（上）」）：是分段标记不是片名
+    t = re.sub(r"\s*[（(]\s*[上中下]\s*[)）]", " ", t)
+    # 分类前缀（`动画 ｜ 熊出没…` / `电视剧 | 某剧`）：盘搜/分享常把分类词拼在片名前，
+    # 不清掉会让 TMDB 按「动画 ｜ 熊出没之环球大冒险」匹配失败。
+    t = re.sub(
+        r"^\s*(?:动画片?|电视剧?|电影|综艺|纪录片|动漫)\s*[｜|丨]\s*", "", t)
+    # 粘连画质前缀（`4KDV｜狮城山海` / `4KHDR｜…` / `4K60FPS｜…`）：`4KDV` 被 _TITLE_NOISE
+    # 的 `4K` 剥离后剩「DV｜狮城山海」，DV 不在技术词里 → 进 TMDB 匹配失败。
+    t = re.sub(
+        r"^\s*\d?K\s*(?:DV|HDR(?:10\+)?|60FPS|120FPS|SDR|HDR)\s*[｜|丨]\s*", "", t, flags=re.I)
+    # 剥「（更新中）」这类连载状态标注（`Season 09（更新中）` 兜底成剧名时）
+    t = re.sub(r"\s*[（(]\s*更新中\s*[)）]", " ", t)
     # 去掉年份（连同括号，避免留下 "( )" 空括号）。含全角括号。
     if year:
         t = re.sub(r"[\.\(\[\s_\-（]" + str(year) + r"[\.\)\]\s_\-）]?", " ", t)
@@ -128,6 +235,8 @@ def _clean_title(text: str, year: Optional[int] = None) -> str:
     t = re.sub(
         r"\s*[（【]\s*(?:(?:19|20)\d{2}|Unknown|未知|不详|null|None)\s*[）】]",
         " ", t, flags=re.I)
+    # 去分辨率写法（1920x1080 / 1280×720）：不是标题，留着会污染 TMDB 匹配
+    t = re.sub(r"\b\d{3,4}\s*[xX×]\s*\d{3,4}\b", " ", t)
     # 剥画质方括号标签【4K HDR】、花括号元信息 {tmdb-60192}
     t = re.sub(r"【[^】]*】", " ", t)
     t = re.sub(r"\{[^}]*\}", " ", t)
@@ -137,6 +246,9 @@ def _clean_title(text: str, year: Optional[int] = None) -> str:
         r"[【\[]\s*(?:\d{3,4}[pi]|4K|UHD|BluRay|BDRip|WEB-?DL|WEBRip|HDTV|REMUX|"
         r"HEVC|AVC|x26[45]|10\s*bit|DoVi|HDR|DV|AAC|FLAC|Atmos|DTS)[^\]】]*",
         " ", t, flags=re.I)
+    # 剥纯播出日期串（`2025.06.28-加餐` / `20250627.第1期` / `2025-06-28`）：
+    # 综艺/直播资源常把播出日期拼在标题前，不剥会入库成「2025 06 28-加餐」。
+    t = _DATE_RE.sub(" ", t)
     # 剥末尾版本号（2.0 / 2160p.10bit 这类点号分隔的规格）
     t = re.sub(r"[\.\-_]?\d+\.\d+$", " ", t)
     # 剥末尾分卷计数 (2) / (11)
@@ -179,11 +291,32 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
     """
     name = file_name.strip()
     stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", name)
+    # 日期串在季集/年份识别**之前**剥离：`20250627.第1期` 里的 2025 会被
+    # 季集正则截成 E2025（集号错到 2025），`2025.06.28-加餐` 的标题也带数字残片。
+    stem = _DATE_RE.sub(" ", stem)
+
+    # 文件名自带 TMDB 标注（`(tmdbid=106449)` / `{tmdb-60192}`）→ 直接取 id，
+    # 并从待清洗的串里剥掉这段：不剥的话它会粘进标题，让 TMDB 标题匹配失败。
+    tmdb_id = ""
+    tm = _TMDB_ID_RE.search(stem)
+    if tm:
+        tmdb_id = tm.group(1)
+        stem = (stem[:tm.start()] + " " + stem[tm.end():]).strip()
 
     season = episode = None
+    # 季号是不是文件名显式写出来的（S05 / 第2季）。`第8期` / `E08` 只给集号时
+    # 这里的 season=1 是默认值，不能拿它盖掉父目录链里的真实季号
+    # （实测非正式会谈 11 个 Season 目录的「第8期」全进 S01，集号互相覆盖）。
+    season_explicit = False
+    ep_cut = -1
     for pat, kind in _TV_PATTERNS:
         m = pat.search(stem)
         if m:
+            # 「1920x1080」里的 20x108 不是季集：只有 x_se 模式前面会直接粘数字
+            # （其余模式要求前缀分隔符或行首，`2019.S01E01` 的 `.` 前面是数字但合法）。
+            if kind == "x_se" and m.start() > 0 and stem[m.start() - 1].isdigit():
+                continue
+            ep_cut = m.start()
             if kind == "se":
                 season, episode = int(m.group(1)), int(m.group(2))
             elif kind == "x_se":
@@ -193,10 +326,23 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
             elif kind == "ep" and season is None:
                 episode = int(m.group(1))
                 season = 1
+                season_explicit = False
             elif kind == "cn_ep" and episode is None:
                 episode = int(m.group(1))
                 season = season or 1
+                season_explicit = season_explicit or False
+            if kind in ("se", "x_se", "cn_se"):
+                season_explicit = True
             break
+
+    # 「合集 1-4」多集合包：季集正则匹配不到时用它兜底，集号取区间起点。
+    # 匹配位置同时作为标题截断点，避免 `｜ 集名1 & 集名2 …` 被当成片名。
+    if episode is None:
+        rm = _EP_RANGE_RE.search(stem)
+        if rm:
+            episode = int(rm.group(1))
+            season = season or 1
+            ep_cut = rm.start()
 
     year = None
     ym = _YEAR_RE.search(stem)
@@ -215,6 +361,21 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
     # 方括号块拆出来单独存：如果剥完标题空了，说明片名就在方括号里（如 [看见恶魔][...]），
     # 这时用第一个「像片名」的方括号块当标题候选。
     rest, blocks = _split_bracket_blocks(stem)
+    # 季集标记之后是「集名」而不是作品名：`凡人修仙传 - S01E01 - 风起天南1：七玄门`
+    # 里的「风起天南1：七玄门」是单集标题，保留会把每集识别成一部新作品（TMDB 搜不到）。
+    # 只在标记**前面**确实有片名时才截（`[S01E01] 凡人修仙传` 这类标记在前的不能截）。
+    if ep_cut > 0:
+        head = _clean_title(stem[:ep_cut], year)
+        if head:
+            rest, blocks = _split_bracket_blocks(stem[:ep_cut])
+    elif ep_cut == 0:
+        # 文件名以季集标记开头：`S01E01 新的一天来临了.mkv` 后面是**单集标题**，
+        # 不是作品名，不能再参与标题清洗（否则每集变成一部独立作品，实测一个分享
+        # 生成 13 部以单集名命名的假剧）。
+        # 例外：标记被方括号/圆括号包着（`[S01E01] 凡人修仙传`）时后面通常是片名。
+        wrap = re.match(
+            r"[\[\(（【]\s*S\d{1,2}E\d{1,4}\s*[\]\)）】]", stem, re.I)
+        rest, blocks = (stem[wrap.end():], []) if wrap else ("", [])
     bracket_cleaned = re.sub(r"[\[\]]", " ", rest)
     # 技术发布边界截断：首次出现分辨率/片源/编码/音轨关键词之后全是发布规格
     # （点号分隔的 "2160P.UHD.BluRay.Remux..." 串），丢给画质提取器单独处理，
@@ -234,8 +395,34 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
     if not title and fallback_title:
         title = _clean_title(fallback_title, year)
 
-    # 标题只剩年份 → 无效标题（避免生成 "2026 (2012)" 这种空壳作品名）
-    # 仅当这个年份就是本次解析出的年份时才算残留（否则 "2001" 这种真片名会被误杀）
+    # 占位标题（`Season 02` / `P20` / `S13P15A` / `[P08]…`）：不是作品名。
+    # 兜底目录名也是占位时不能再硬凑，标记无标题由调用方跳过 ——
+    # 实测「五十公里桃花坞/Season 02/S02E03.mp4」被入库成作品「Season 02」，
+    # 「非正式会谈/Season 09/[P20]第8期…」入库成「P20」。
+    # 纯数字标题不走这里：交给下面的集号分支（它还要看父目录决定保留还是丢弃）。
+    if title and not re.fullmatch(r"\d+", title.strip()) \
+            and _is_placeholder_title(title):
+        title = ""
+
+    # 文件名只有编号（`001.mkv` / `581.mkv` / `1073.mp4`）→ 是集号不是片名。
+    # 不拦的话每集都会被当成一部独立作品去刮 TMDB —— 实测「海贼王1999/S01/001.mkv…」
+    # 整包分享因此发起 800+ 次串行查询，把整轮盘搜扫描卡死 50 分钟。
+    # 处理：父目录是季目录（S01/Season 1/第X季）→ 无标题，由调用方跳过；
+    #       父目录有文字 → 用父目录当片名（海贼王1999/581.mkv → 海贼王）；
+    #       无父目录 → 前导零或超四位视为集号丢弃，1899/1917/2001 这类真片名保留。
+    if title and re.fullmatch(r"\d+", title.strip()):
+        num = title.strip()
+        pdir = (fallback_title or "").strip()
+        cand = _clean_title(pdir, year) if pdir else ""
+        if pdir and not _SEASON_DIR_RE.match(pdir) and cand \
+                and not re.fullmatch(r"\d+", cand.strip()):
+            title = cand
+        elif not pdir and not num.startswith("0") and len(num) <= 4:
+            pass
+        else:
+            title = ""
+    # 标题只剩年份 → 无效标题（避免 "2026 (2012)" 这种空壳名）。
+    # 仅当这个年份就是本次解析出的年份时才算残留（"2001" 这种真片名保留）。
     if title and year and re.fullmatch(r"(?:19|20)\d{2}", title.strip()):
         title = ""
 
@@ -259,8 +446,23 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
         "confidence": 0.6,
         "source": "regex",
         "unidentified": unidentified,
+        "season_explicit": season_explicit,
         "stem": stem,
+        "tmdb_id": tmdb_id,
     }
+
+
+def build_new_name(title: str, year: Any, category: str,
+                   season: Any = None, episode: Any = None) -> str:
+    """按分类拼规范文件名（Title (Year) [SxxExx]）。
+
+    识别结果里的 new_name 必须在 TMDB 补出年份/中文名后重算，
+    否则会残留 "(Unknown)"。
+    """
+    safe_title = re.sub(r'[\\/:*?"<>|]', " ", str(title or "")).strip()
+    if category_rules.use_episode_naming(category, season, episode):
+        return f"{safe_title} ({year or 'Unknown'}) S{int(season or 1):02d}E{int(episode or 1):02d}"
+    return f"{safe_title} ({year or 'Unknown'})"
 
 
 def _extract_json(text: str) -> Optional[Any]:
@@ -287,25 +489,65 @@ def _extract_json(text: str) -> Optional[Any]:
 
 
 async def _call_llm(api_url: str, api_key: str, model: str, user_prompt: str,
-                    timeout: float = 60.0, system: Optional[str] = None) -> str:
+                    timeout: float = 60.0, system: Optional[str] = None,
+                    messages: Optional[List[Dict[str, str]]] = None,
+                    temperature: float = 0.1) -> str:
+    """调 OpenAI 兼容的 /chat/completions。
+
+    :param messages: 传了就直接用它（多轮对话用）；不传则按 [system, user] 自造。
+                     现有调用方（recognize_names / test_connection）不传此参数，行为不变。
+    :param temperature: 聊天场景可调高一点（如 0.3），识别场景保持 0.1。
+    """
     url = api_url.rstrip("/")
     if not url.endswith("/chat/completions"):
         url = url + "/chat/completions" if url.endswith("/v1") else url.rsplit("/v1", 1)[0] + "/v1/chat/completions"
-    if system is None:
-        system = _SYSTEM_PROMPT
-    messages = []
-    if system:
-        messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": user_prompt})
+    if messages is None:
+        if system is None:
+            system = _SYSTEM_PROMPT
+        messages = []
+        if system:
+            messages.append({"role": "system", "content": system})
+        messages.append({"role": "user", "content": user_prompt})
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(
             url,
             headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-            json={"model": model, "messages": messages, "temperature": 0.1},
+            json={"model": model, "messages": messages, "temperature": temperature},
         )
         resp.raise_for_status()
         data = resp.json()
         return data["choices"][0]["message"]["content"]
+
+
+async def call_llm_retry(messages: List[Dict[str, str]], system: Optional[str] = None,
+                         temperature: float = 0.1, timeout: float = 90.0,
+                         retries: int = 2, model: Optional[str] = None) -> str:
+    """带退避重试的 LLM 调用（供 AI 聊天用）。
+
+    第三方兼容接口偶发 5xx / 超时是常态，重试比直接失败体验好。
+    重试间隔 1s、3s（指数退避上限 8s）。
+    :param model: 指定模型；不传则用「AI 中心」里配置的默认模型（AI 助手可独立选模型）。
+    """
+    cfg = get_ai_config()
+    use_model = (model or "").strip() or cfg.get("model") or ""
+    if not (cfg.get("api_url") and cfg.get("api_key") and use_model):
+        raise RuntimeError("请先在「AI 中心」里填写 API URL / API Key / 模型")
+    if system:
+        messages = [{"role": "system", "content": system}] + list(messages)
+    last_err: Optional[Exception] = None
+    for attempt in range(max(1, retries + 1)):
+        try:
+            return await _call_llm(cfg["api_url"], cfg["api_key"], use_model, "",
+                                   timeout=timeout, messages=messages,
+                                   temperature=temperature)
+        except Exception as e:
+            last_err = e
+            if attempt >= retries:
+                break
+            wait = min(8, 2 ** attempt)
+            logger.warning("LLM 调用失败（第 %d 次），%s 后重试: %s", attempt + 1, wait, e)
+            await asyncio.sleep(wait)
+    raise RuntimeError(f"AI 接口调用失败: {last_err}")
 
 
 _SYSTEM_PROMPT = """你是影视文件名识别引擎。对输入的每个视频文件名，识别出：
@@ -417,3 +659,44 @@ async def test_connection() -> Dict[str, Any]:
         return {"success": True, "message": f"连接正常，模型回复: {reply.strip()[:50]}"}
     except Exception as e:
         return {"success": False, "message": f"连接失败: {e}"}
+
+
+async def enrich_with_tmdb(info: Dict[str, Any], scrape: bool = True) -> Dict[str, Any]:
+    """把 TMDB 刮削结果合并进识别结果 info（需配了 Key 且已启用）。
+
+    合并内容：中文名替换标题、年份以 TMDB 为准、六分类按 TMDB genre 判定。
+    结果挂在 info["tmdb"]，source 置 "tmdb"。
+    """
+    if not scrape:
+        return info
+    try:
+        import tmdb_service
+    except Exception:
+        return info
+    try:
+        if not tmdb_service.tmdb_enabled():
+            return info
+        t = await tmdb_service.scrape(info.get("title") or "", info.get("year"),
+                                      info.get("category"))
+        if not t:
+            return info
+        info["title"] = t["name"]
+        if t.get("year"):
+            info["year"] = t["year"]
+        genres = t.get("genres") or []
+        if genres:
+            info["category"] = category_rules.classify_by_genres(
+                genres, t.get("media_type") or "movie", t["name"],
+                t.get("keywords") or [])
+        elif t.get("media_type"):
+            info["category"] = t["media_type"]
+        info["tmdb"] = t
+        info["source"] = "tmdb"
+        # 标题/年份/分类都被 TMDB 改过了 → 规范文件名必须重算，
+        # 否则会拿旧 new_name（带 "(Unknown)"）去改名。
+        info["new_name"] = build_new_name(
+            info["title"], info.get("year"), info.get("category"),
+            info.get("season"), info.get("episode"))
+    except Exception as e:
+        logger.warning("TMDB enhance failed: %s", e)
+    return info

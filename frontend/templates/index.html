@@ -102,7 +102,7 @@
                     <section class="stats-section" :class="{collapsed: isMobile && statsCollapsed}">
                         <!-- 移动端收起态：一行紧凑摘要，点击展开 -->
                         <div v-if="isMobile && statsCollapsed" class="stats-summary" @click="statsCollapsed = false">
-                            <span class="ss-main"><el-icon><Film /></el-icon>媒体入库 <b>{{ stats.media_total }}</b></span>
+                            <span class="ss-main"><el-icon><Film /></el-icon>媒体入库 <b>{{ stats.media_total }}</b> 部<template v-if="stats.media_episodes"> · {{ stats.media_episodes }} 集</template></span>
                             <span class="ss-sub">总链接 {{ stats.total }} · 已完成 {{ stats.completed }}</span>
                             <span class="ss-caret"><el-icon><ArrowDown /></el-icon></span>
                         </div>
@@ -115,7 +115,7 @@
                                 <div class="stat-card stat-pending"><div class="stat-icon"><el-icon :size="26"><Clock /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.pending }}</div><div class="stat-label">待处理</div></div></div>
                                 <div class="stat-card stat-shared"><div class="stat-icon"><el-icon :size="26"><Share /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.shared }}</div><div class="stat-label">已分享</div></div></div>
                                 <div class="stat-card stat-completed"><div class="stat-icon"><el-icon :size="26"><CircleCheck /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.completed }}</div><div class="stat-label">已完成</div></div></div>
-                                <div class="stat-card stat-media"><div class="stat-icon"><el-icon :size="26"><Film /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.media_total }}</div><div class="stat-label">媒体入库</div></div></div>
+                                <div class="stat-card stat-media"><div class="stat-icon"><el-icon :size="26"><Film /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.media_total }}</div><div class="stat-label">入库作品</div></div></div>
                                 <div class="stat-card stat-failed"><div class="stat-icon"><el-icon :size="26"><CircleClose /></el-icon></div><div class="stat-content"><div class="stat-value">{{ stats.failed }}</div><div class="stat-label">失败</div></div></div>
                             </div>
                         </div>
@@ -123,23 +123,43 @@
 
                     <section class="content-section">
                         <div class="media-container">
-                            <div class="list-toolbar">
-                                <el-radio-group v-model="mediaCategory" @change="loadMedia" class="cat-filter">
-                                    <el-radio-button value="">全部 ({{ mediaCounts.all || mediaTotal }})</el-radio-button>
-                                    <el-radio-button value="movie">电影 ({{ mediaCounts.movie }})</el-radio-button>
-                                    <el-radio-button value="tv">电视剧 ({{ mediaCounts.tv }})</el-radio-button>
-                                    <el-radio-button value="variety">综艺 ({{ mediaCounts.variety }})</el-radio-button>
-                                    <el-radio-button value="anime">动漫 ({{ mediaCounts.anime }})</el-radio-button>
-                                    <el-radio-button value="cartoon">动画片 ({{ mediaCounts.cartoon }})</el-radio-button>
-                                    <el-radio-button value="doc">纪录片 ({{ mediaCounts.doc }})</el-radio-button>
-                                </el-radio-group>
-                                <el-input v-model="mediaKeyword" placeholder="搜索标题" clearable class="media-search" @keyup.enter="loadMedia">
-                                    <template #append><el-button @click="loadMedia"><el-icon><Search /></el-icon></el-button></template>
-                                </el-input>
-                                <span class="toolbar-spacer"></span>
-                                <el-button round @click="scrapeAllMedia" :loading="loading" title="对没有海报的条目批量刮削补全封面"><el-icon><icon-picture /></el-icon>补全封面</el-button>
-                                <el-button round @click="reclassifyMedia" :loading="loading" title="按 TMDB 类型重新判定分类（电影/电视剧/综艺/动漫/动画片/纪录片）"><el-icon><Refresh /></el-icon>重新分类</el-button>
-                                <el-button round @click="scanMedia" :loading="loading"><el-icon><Refresh /></el-icon>扫描入库</el-button>
+                            <div class="media-toolbar">
+                                <div class="media-cats">
+                                    <el-radio-group v-model="mediaCategory" @change="loadMedia" class="cat-filter">
+                                        <el-radio-button value=""><span class="cf-name">全部</span><span class="cf-num">{{ mediaCounts.all || mediaTotal }}</span></el-radio-button>
+                                        <el-radio-button value="movie"><span class="cf-name">电影</span><span class="cf-num">{{ mediaCounts.movie }}</span></el-radio-button>
+                                        <el-radio-button value="tv"><span class="cf-name">电视剧</span><span class="cf-num">{{ mediaCounts.tv }}</span></el-radio-button>
+                                        <el-radio-button value="variety"><span class="cf-name">综艺</span><span class="cf-num">{{ mediaCounts.variety }}</span></el-radio-button>
+                                        <el-radio-button value="anime"><span class="cf-name">动漫</span><span class="cf-num">{{ mediaCounts.anime }}</span></el-radio-button>
+                                        <el-radio-button value="cartoon"><span class="cf-name">动画片</span><span class="cf-num">{{ mediaCounts.cartoon }}</span></el-radio-button>
+                                        <el-radio-button value="doc"><span class="cf-name">纪录片</span><span class="cf-num">{{ mediaCounts.doc }}</span></el-radio-button>
+                                    </el-radio-group>
+                                </div>
+                                <div class="media-tools">
+                                    <el-input v-model="mediaKeyword" placeholder="搜索标题" clearable class="media-search" @keyup.enter="loadMedia" @clear="loadMedia">
+                                        <template #append><el-button @click="loadMedia"><el-icon><Search /></el-icon></el-button></template>
+                                    </el-input>
+                                    <span class="toolbar-spacer"></span>
+                                    <el-button round @click="scrapeAllMedia" :loading="scrapeBusy" title="对没有海报的条目批量刮削补全封面"><el-icon><icon-picture /></el-icon>补全封面</el-button>
+                                    <el-button round @click="reclassifyMedia" :loading="loading" title="按 TMDB 类型重新判定分类（电影/电视剧/综艺/动漫/动画片/纪录片）"><el-icon><Refresh /></el-icon>重新分类</el-button>
+                                    <el-button round @click="scanMedia" :loading="loading"><el-icon><Refresh /></el-icon>扫描入库</el-button>
+                                </div>
+                            </div>
+
+                            <div class="scrape-progress" v-if="scrapeBusy || scrapeMissed.length">
+                                <div class="scrape-progress-bar" v-if="scrapeBusy">
+                                    <div class="scrape-progress-in"
+                                        :style="{width: (scrapeProgress.total ? Math.round(scrapeProgress.done * 100 / scrapeProgress.total) : 0) + '%'}"></div>
+                                </div>
+                                <span class="scrape-progress-text" v-if="scrapeBusy">
+                                    正在补全封面 {{ scrapeProgress.done }}/{{ scrapeProgress.total || '…' }}
+                                    <span class="scrape-progress-sub">（已补上 {{ scrapeProgress.ok }} 条，TMDB 查不到 {{ scrapeProgress.fail }} 条）</span>
+                                </span>
+                                <span class="scrape-progress-text" v-else>
+                                    {{ scrapeMissedNames.length }} 部 TMDB 查不到（这类衍生单期/特别版通常没有 TMDB 条目，如需海报可在作品详情里手动点「TMDB 识别」）：
+                                    <span class="scrape-missed-names">{{ scrapeMissedNames.slice(0, 8).join('、') }}{{ scrapeMissedNames.length > 8 ? ' 等' : '' }}</span>
+                                    <el-button text size="small" @click="scrapeMissed = []">收起</el-button>
+                                </span>
                             </div>
 
                             <div class="poster-grid" v-if="groupedMedia.length" v-loading="loading">
@@ -159,8 +179,30 @@
                                     <div class="poster-meta">{{ g.representative.year || '—' }} · {{ {ai:'AI', tmdb:'TMDB', regex:'规则'}[g.representative.identify_source] || '规则' }}</div>
                                 </div>
                             </div>
-                            <div v-else class="empty-tip" style="padding:60px 0">
-                                媒体库还是空的。处理过的链接会自动按规则入库，也可以点「扫描入库」补全。
+                            <div v-else class="empty-tip" style="padding:48px 0">
+                                <template v-if="mediaKeyword && mediaSuggest.length">
+                                    <div style="margin-bottom:22px">没找到「{{ mediaKeyword }}」，是不是想找：</div>
+                                    <div class="suggest-grid">
+                                        <div v-for="s in mediaSuggest" :key="s.name" class="poster suggest-poster" @click="pickSuggest(s)">
+                                            <div class="poster-art" :class="'cat-' + s.category">
+                                                <img v-if="s.poster_url" :src="s.poster_url" :alt="s.name" class="poster-img" loading="lazy"
+                                                    @error="e => e.target.style.display='none'">
+                                                <template v-else>
+                                                    <span class="poster-letter">{{ (s.name || '?')[0].toUpperCase() }}</span>
+                                                </template>
+                                                <span class="poster-cat">{{ catLabel(s.category) }}</span>
+                                            </div>
+                                            <div class="poster-title" :title="s.name">{{ s.name }}</div>
+                                            <div class="poster-meta">{{ s.year || '—' }}</div>
+                                        </div>
+                                    </div>
+                                </template>
+                                <template v-else-if="mediaKeyword">
+                                    没找到「{{ mediaKeyword }}」。换个关键词试试，或先处理对应链接入库。
+                                </template>
+                                <template v-else>
+                                    媒体库还是空的。处理过的链接会自动按规则入库，也可以点「扫描入库」补全。
+                                </template>
                             </div>
                         </div>
                     </section>
@@ -191,7 +233,7 @@
                                         </div>
                                     </el-form-item>
                                     <el-alert v-if="autoOrganize && !tmdbCfg.api_key_set" type="warning" :closable="false" show-icon
-                                        title="未配置 TMDB Key，将用规则命名（无中文名）。可在右侧「TMDB 识别与刮削」卡片填入后启用。" class="mb-alert"></el-alert>
+                                        title="未配置 TMDB Key，将用规则命名（无中文名）。可在右侧「AI 中心」卡片填入后启用。" class="mb-alert"></el-alert>
                                     <div class="form-actions">
                                         <el-button type="primary" @click="processPasteText" round size="large" :loading="loading">
                                             <el-icon><VideoPlay /></el-icon>开始处理
@@ -222,23 +264,213 @@
                         </div>
                     </section>
                 </div>
+
+                <!-- ============ 视图 C：AI 助手 ============ -->
+                <div v-show="activeTab==='chat'" class="view view-chat">
+                    <section class="content-section">
+                        <div class="card chat-card">
+                            <div class="chat-hint">
+                                <el-icon><chatdotround /></el-icon>
+                                <span>用自然语言下达指令，例如「媒体库有多少条」「把庆余年改名」「帮我整理剧集」。<b>改名 / 整理 / 重新生成 STRM 等破坏性操作会先给出计划清单，回复「确认」才会执行。</b></span>
+                            </div>
+                            <div class="chat-model-bar">
+                                <span class="cml">对话模型</span>
+                                <el-select v-model="chatModel" size="small" filterable allow-create clearable @change="saveChatModel"
+                                    :placeholder="aiCfg.model ? `跟随默认（${aiCfg.model}）` : '跟随默认模型'" style="width:260px;max-width:60%">
+                                    <el-option v-for="m in aiModels" :key="m" :label="m" :value="m"></el-option>
+                                </el-select>
+                                <el-button size="small" round @click="loadAiModels" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
+                            </div>
+
+                            <div class="chat-list" ref="chatListEl">
+                                <div v-if="!chatMessages.length" class="chat-empty">
+                                    <el-icon :size="42"><chatdotround /></el-icon>
+                                    <p>还没有对话，问点什么吧。</p>
+                                </div>
+                                <div v-for="(m, i) in chatMessages" :key="i" class="chat-row" :class="m.role === 'user' ? 'me' : 'ai'">
+                                    <div class="chat-bubble">
+                                        <div class="chat-text">{{ m.content }}</div>
+                                        <div v-if="m.plan && m.plan.summary_lines && m.plan.summary_lines.length" class="chat-plan">
+                                            <div class="chat-plan-title">
+                                                <el-icon><List /></el-icon>
+                                                {{ m.plan.status === 'pending' ? '待执行计划' : (m.plan.status === 'done' ? '已执行计划' : '已取消计划') }}
+                                            </div>
+                                            <div v-for="(l, j) in m.plan.summary_lines" :key="j" class="plan-line">{{ l }}</div>
+                                            <div v-if="m.plan.status === 'pending'" class="chat-plan-actions">
+                                                <el-button type="primary" size="small" round @click="confirmChatPlan(m.plan.id, true)">
+                                                    <el-icon><Check /></el-icon>确认执行
+                                                </el-button>
+                                                <el-button size="small" round @click="confirmChatPlan(m.plan.id, false)">取消</el-button>
+                                            </div>
+                                            <div v-else class="chat-plan-state">
+                                                {{ m.plan.status === 'done' ? '已执行' : (m.plan.status === 'rejected' ? '已取消' : '') }}
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                                <div v-if="chatBusy" class="chat-row ai">
+                                    <div class="chat-bubble chat-typing"><span></span><span></span><span></span></div>
+                                </div>
+                            </div>
+
+                            <div class="chat-input">
+                                <el-input v-model="chatInput" type="textarea" :rows="2" resize="none"
+                                    placeholder="输入指令，Enter 发送 / Shift+Enter 换行"
+                                    @keydown.enter.exact.prevent="sendChat"></el-input>
+                                <div class="chat-input-actions">
+                                    <el-button size="small" round @click="clearChatHistory">清空对话</el-button>
+                                    <el-button type="primary" round @click="sendChat" :loading="chatBusy" :disabled="!chatInput.trim()">
+                                        <el-icon><Promotion /></el-icon>发送
+                                    </el-button>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+
+                <!-- ============ 视图 D：追剧日历 ============ -->
+                <div v-show="activeTab==='calendar'" class="view view-calendar">
+                    <section class="content-section">
+                        <div class="card drama-card-wrap">
+                            <div class="drama-toolbar">
+                                <el-input v-model="dramaNewTitle" placeholder="作品名，例如 凡人修仙传" clearable
+                                    class="drama-title-input" @keyup.enter="addDrama"></el-input>
+                                <div class="drama-opt">
+                                    <span class="dol">季</span>
+                                    <el-input-number v-model="dramaNewSeason" :min="1" :max="30" size="small" controls-position="right" class="drama-season"></el-input-number>
+                                </div>
+                                <el-select v-model="dramaNewWeekday" clearable placeholder="每周几" size="small" class="drama-weekday">
+                                    <el-option v-for="i in 7" :key="i" :label="['周一','周二','周三','周四','周五','周六','周日'][i-1]" :value="i"></el-option>
+                                </el-select>
+                                <el-input-number v-model="dramaNewTotal" :min="0" :max="2000" size="small" placeholder="总集数" controls-position="right" class="drama-total"></el-input-number>
+                                <el-button type="primary" round class="drama-add-btn" @click="addDrama" :loading="dramaBusy"><el-icon><Plus /></el-icon>添加追剧</el-button>
+                                <el-button round class="drama-refresh-btn" @click="loadDrama" :loading="dramaBusy"><el-icon><Refresh /></el-icon></el-button>
+                                <div class="drama-notify-switch" title="追剧检查到新集入库时，在 AI 助手会话和 QQ 里发通知">
+                                    <el-switch v-model="dramaNotify" size="small" @change="saveDramaNotify"
+                                        active-text="新集通知" inactive-text="新集通知关"></el-switch>
+                                </div>
+                            </div>
+
+                            <div class="drama-grid" v-if="dramaList.length" v-loading="dramaBusy">
+                                <div class="drama-card" v-for="d in dramaList" :key="d.id">
+                                    <div class="drama-poster">
+                                        <img v-if="d.poster_url" :src="d.poster_url" :alt="d.title" loading="lazy" />
+                                        <span v-else class="drama-poster-ph">{{ (d.title || '?').slice(0, 1) }}</span>
+                                        <span class="drama-poster-shade"></span>
+                                        <span v-if="Number(d.current_episode) > 0" class="drama-poster-ep">E{{ String(d.current_episode).padStart(2, '0') }}</span>
+                                    </div>
+                                    <div class="drama-body">
+                                        <div class="drama-head">
+                                            <div class="drama-title" :title="d.title">{{ d.title }}</div>
+                                            <span class="dm-status" :class="'st-' + (d.status || 'active')">{{ d.status_label }}</span>
+                                        </div>
+                                        <div class="drama-meta">
+                                            <span v-if="d.year" class="dm-chip">{{ d.year }}</span>
+                                            <span class="dm-chip">S{{ String(d.season || 1).padStart(2, '0') }}</span>
+                                            <el-popover placement="bottom-start" :width="236" trigger="click">
+                                                <template #reference>
+                                                    <span class="dm-chip dm-chip-wd" :class="{ 'is-set': !!d.weekday_text }">
+                                                        <el-icon><Calendar /></el-icon>{{ d.weekday_text || '设定更新日' }}
+                                                    </span>
+                                                </template>
+                                                <div class="drama-wd-pick">
+                                                    <button v-for="(w, i) in ['周一','周二','周三','周四','周五','周六','周日']" :key="i"
+                                                        class="drama-wd-btn" :class="{on: Number(d.update_weekday) === i + 1}"
+                                                        @click="setDramaWeekday(d, i + 1)">{{ w }}</button>
+                                                    <button class="drama-wd-btn" :class="{on: !d.update_weekday}"
+                                                        @click="setDramaWeekday(d, 0)">不指定</button>
+                                                </div>
+                                            </el-popover>
+                                        </div>
+                                        <div class="drama-progress">
+                                            <div class="dp-line" v-if="Number(d.total_episodes) > 0"><span class="dp-fill" :style="{ width: dramaPct(d) + '%' }"></span></div>
+                                            <span class="dp-text">{{ d.progress_text }}</span>
+                                        </div>
+                                        <div class="drama-next">
+                                            <el-icon><Clock /></el-icon>
+                                            <span>{{ d.next_text }}</span>
+                                        </div>
+                                        <div class="drama-last" v-if="d.last_result" :title="d.last_result">{{ d.last_result }}</div>
+                                        <div class="drama-actions">
+                                            <el-button size="small" round type="primary" @click="checkDrama(d)" :loading="d._busy"><el-icon><Search /></el-icon>立即检查</el-button>
+                                            <el-button size="small" round @click="toggleDrama(d)" :disabled="d._busy">{{ d.status === 'paused' ? '恢复' : '暂停' }}</el-button>
+                                            <el-button size="small" round @click="refreshDrama(d)" :disabled="d._busy">刷新日期</el-button>
+                                            <el-button size="small" round text @click="removeDrama(d)" :disabled="d._busy">移除</el-button>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div v-else class="empty-tip" style="padding:60px 0">
+                                还没有追剧。在上面输入作品名点「添加追剧」，或在 AI 助手里说「追一下凡人修仙传」。
+                            </div>
+                        </div>
+                    </section>
+                </div>
+
+                <!-- ============ 视图 E：播放历史 ============ -->
+                <div v-show="activeTab==='history'" class="view view-history">
+                    <section class="content-section">
+                        <div class="history-toolbar">
+                            <h3 class="history-title"><el-icon><Clock /></el-icon>播放历史</h3>
+                            <span class="toolbar-spacer"></span>
+                            <el-button round @click="loadHistory" :loading="historyBusy"><el-icon><Refresh /></el-icon>刷新</el-button>
+                            <el-button round text type="danger" @click="clearHistory" :disabled="!historyList.length"><el-icon><Delete /></el-icon>清空全部</el-button>
+                        </div>
+                        <div class="poster-grid" v-if="historyList.length" v-loading="historyBusy">
+                            <div v-for="h in historyList" :key="h.work_key" class="poster history-poster" @click="openHistory(h)">
+                                <div class="poster-art" :class="'cat-' + h.category">
+                                    <img v-if="h.poster_url" :src="h.poster_url" :alt="h.name" class="poster-img" loading="lazy"
+                                        @error="e => e.target.style.display = 'none'">
+                                    <template v-else>
+                                        <span class="poster-letter">{{ (h.name || '?')[0].toUpperCase() }}</span>
+                                    </template>
+                                    <span class="poster-cat">{{ catLabel(h.category) }}</span>
+                                    <span v-if="h.is_tv" class="poster-ep">看到 {{ Number(h.season_count) > 1 ? 'S' + Math.max(1, Number(h.season) || 1) : '' }}E{{ String(h.episode || 0).padStart(2, '0') }}</span>
+                                    <div class="history-bar"><div class="history-bar-in" :style="{ width: (h.progress_pct || 0) + '%' }"></div></div>
+                                    <button class="history-del" title="移除该作品的播放历史" @click.stop="removeHistory(h)">
+                                        <el-icon><Delete /></el-icon>
+                                    </button>
+                                </div>
+                                <div class="poster-title" :title="h.name">{{ h.name }}</div>
+                                <div class="poster-meta">{{ historyMeta(h) }}</div>
+                            </div>
+                        </div>
+                        <div v-else class="empty-tip" style="padding:60px 0">
+                            还没有播放记录。在媒体库里点开任意作品播放一次，就会出现在这里。
+                        </div>
+                    </section>
+                </div>
             </div>
 
 
-            <!-- ============ 右侧常驻配置栏（移动端退化为 drawer） ============ -->
-            <aside class="app-sidebar">
+            <!-- ============ 右侧常驻配置栏（≤1024px 时同一份内容滑出为抽屉） ============ -->
+            <!-- 聊天视图下隐藏：侧栏比聊天卡高，会撑开 grid 行高导致整页可滚 -->
+            <!-- 注意：这份侧栏只写一次，桌面常驻 / 移动抽屉共用；不要在此再复制一份进 el-drawer -->
+            <div class="sb-scrim" :class="{ show: drawerVisible }" @click="drawerVisible=false"></div>
+            <aside class="app-sidebar" :class="{ 'sb-open': drawerVisible }" v-show="activeTab!=='chat' || drawerVisible">
                 <div class="sb-head">
                     <span class="sb-title"><el-icon><Setting /></el-icon>配置</span>
+                    <button class="sb-close-mobile" @click="drawerVisible=false" title="关闭"><el-icon><Close /></el-icon></button>
                     <button class="sb-collapse-btn" @click="toggleSidebar" title="收起 / 展开侧栏"><el-icon><ArrowRight /></el-icon></button>
                 </div>
                 <!-- 收起态显示的细竖条手柄，点击恢复 -->
                 <div class="sb-rail" @click="toggleSidebar" title="展开侧栏"><el-icon><ArrowRight /></el-icon></div>
 
+                <!-- ================= 组 1：账号与远程 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.acct}">
+                    <div class="sb-group-h" @click="toggleGroup('acct')">
+                        <el-icon><User /></el-icon>
+                        <span class="sb-group-t">账号与远程</span>
+                        <span class="sb-group-meta">{{ authStatus.logged_in ? '115 已登录' : '115 未登录' }} · {{ qqStatus.bound ? 'QQ 已绑定' : 'QQ 未绑定' }}</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.acct">
+
                 <!-- 115 账号 -->
                 <div class="card" :class="{open: fold.login}">
                     <div class="card-h" @click="toggleFold('login')">
                         <div class="ci"><el-icon><Lock /></el-icon></div>
-                        <div class="grow"><h3>115 账号</h3><div class="sub">{{ authStatus.logged_in ? `已登录：${userName}` : '未登录 —— 扫码或 Cookie 登录后才能转存分享' }}</div></div>
+                        <div class="grow"><h3>115 账号</h3><div class="sub">{{ authStatus.logged_in ? (userName === '已登录' ? '已登录' : '已登录：' + userName) : '未登录 —— 扫码或 Cookie 登录后才能转存分享' }}</div></div>
                         <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                     </div>
                     <div class="card-b" v-show="fold.login">
@@ -278,31 +510,68 @@
                     </div>
                 </div>
 
-                <!-- TMDB 识别与刮削 -->
-                <div class="card" :class="{open: fold.tmdbCfg}">
-                    <div class="card-h" @click="toggleFold('tmdbCfg')">
-                        <div class="ci"><el-icon><icon-picture /></el-icon></div>
-                        <div class="grow"><h3>TMDB 识别与刮削</h3><div class="sub">{{ tmdbCfg.api_key_set ? (tmdbCfg.enabled ? '已启用 · 自动刮削中文名/海报/简介' : 'Key 已配置，但当前未启用') : '配置 Key 后自动匹配 TMDB（中文名 + 海报 + 评分）' }}</div></div>
+                <!-- QQ 机器人 -->
+                <div class="card" :class="{open: fold.qqCfg}">
+                    <div class="card-h" @click="toggleFold('qqCfg')">
+                        <div class="ci"><el-icon><chatdotround /></el-icon></div>
+                        <div class="grow"><h3>QQ 机器人</h3><div class="sub">{{ qqStatus.bound ? (qqStatus.connected ? '已连接，可远程下达指令' : '已绑定，连接中…') : '未绑定 —— 扫码授权后可用 QQ 远程下指令' }}</div></div>
                         <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                     </div>
-                    <div class="card-b" v-show="fold.tmdbCfg">
-                        <div class="inline-actions" style="margin-bottom:10px">
-                            <el-input v-model="tmdbCfg.api_key" :placeholder="tmdbCfg.api_key_masked || 'TMDB API Key'" show-password style="flex:1;min-width:180px"></el-input>
-                            <el-switch v-model="tmdbCfg.enabled" active-text="启用" style="flex-shrink:0"></el-switch>
+                    <div class="card-b" v-show="fold.qqCfg">
+                        <div v-if="qqStatus.bound" class="cfg-row">
+                            <label class="cfg-lbl">已绑定</label>
+                            <div class="cfg-pick">
+                                <span class="cfg-val">AppID {{ qqStatus.bot_appid || '-' }}</span>
+                                <el-tag size="small" round :type="qqStatus.connected ? 'success' : 'info'">{{ qqStatus.connected ? '已连接' : '未连接' }}</el-tag>
+                            </div>
+                            <div class="cfg-hint" v-if="qqStatus.owner_openid">主人 openid：{{ qqStatus.owner_openid }}</div>
+                            <div class="cfg-hint" v-if="qqStatus.last_error" style="color:var(--danger)">{{ qqStatus.last_error }}</div>
                         </div>
-                        <el-input v-model="tmdbCfg.proxy" placeholder="HTTP 代理（国内访问 TMDB 通常需要）" clearable style="margin-bottom:10px"></el-input>
-                        <div class="inline-actions">
-                            <el-button type="primary" round @click="saveTmdbCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
-                            <el-button round @click="testTmdb" :loading="loading">测试</el-button>
+                        <div v-else class="qrcode-wrapper">
+                            <div v-if="qqQrcode" class="qrcode-box" :class="{'is-waiting': qqQrcodeStatus === 'waiting', 'is-scanned': qqQrcodeStatus === 'scanned'}">
+                                <img :src="qqQrcode" alt="QQ 机器人绑定二维码" class="qrcode-image">
+                                <div class="qrcode-overlay" v-if="qqQrcodeStatus !== 'waiting'">
+                                    <div class="overlay-inner">
+                                        <el-tag :type="qqQrcodeStatusType" size="large" effect="dark" round>{{ qqQrcodeStatusText }}</el-tag>
+                                        <el-button v-if="['expired', 'error', 'failed'].includes(qqQrcodeStatus)" type="primary" size="small" round @click="getQqQrcode" style="margin-top: 12px;">
+                                            <el-icon><Refresh /></el-icon>刷新二维码
+                                        </el-button>
+                                    </div>
+                                </div>
+                            </div>
+                            <div v-else class="qrcode-placeholder"><el-icon :size="48"><Camera /></el-icon><p>点击下方按钮获取二维码</p></div>
+                        </div>
+                        <div class="cfg-hint" v-if="qqQrcodeMessage">{{ qqQrcodeMessage }}</div>
+                        <div class="inline-actions" style="margin-top:10px">
+                            <el-button v-if="!qqStatus.bound" type="primary" round @click="getQqQrcode" :loading="qqBusy">
+                                <el-icon><Refresh /></el-icon>获取绑定二维码
+                            </el-button>
+                            <template v-else>
+                                <el-button type="primary" round @click="testQq" :loading="qqBusy"><el-icon><Promotion /></el-icon>发测试消息</el-button>
+                                <el-button round type="danger" plain @click="unbindQq" :loading="qqBusy"><el-icon><Delete /></el-icon>解绑</el-button>
+                            </template>
                         </div>
                     </div>
                 </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 2：入库与整理 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.ingest}">
+                    <div class="sb-group-h" @click="toggleGroup('ingest')">
+                        <el-icon><Folder /></el-icon>
+                        <span class="sb-group-t">入库与整理</span>
+                        <span class="sb-group-meta">{{ ownShareTransfer ? '转存入库' : '直连原分享' }} · {{ autoOrganize ? '自动整理' : '不整理' }}</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.ingest">
 
                 <!-- 转存与整理（添加链接流程的目录 / 开关配置，持久化） -->
                 <div class="card" :class="{open: fold.transCfg}">
                     <div class="card-h" @click="toggleFold('transCfg')">
                         <div class="ci"><el-icon><Folder /></el-icon></div>
-                        <div class="grow"><h3>转存与整理</h3><div class="sub">添加链接时的目录选择与处理开关，改完点保存</div></div>
+                        <div class="grow"><h3>转存与整理</h3><div class="sub">入库方式（转存 / 直连原分享）与目录，改完点保存</div></div>
                         <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                     </div>
                     <div class="card-b" v-show="fold.transCfg">
@@ -313,6 +582,13 @@
                                 <el-button size="small" @click="openDirPicker('targetCid', selectedTargetCid && selectedTargetCid.length ? selectedTargetCid[selectedTargetCid.length-1] : '', '选择转存目录（A）')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
                                 <el-button size="small" text @click="clearTargetCid" v-if="selectedTargetCid && selectedTargetCid.length">清空</el-button>
                             </div>
+                        </div>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">入库方式：用自己的分享（转存）</label>
+                                <el-switch v-model="ownShareTransfer"></el-switch>
+                            </div>
+                            <div class="cfg-hint">{{ ownShareTransfer ? '开：先把资源转存到自己网盘，再生成分享 + STRM（占自己空间，分享归自己）' : '关：不转存，直接为别人的分享生成 STRM 入库（省空间、不撞接收限制；分享失效后由巡检自动换源）' }}</div>
                         </div>
                         <div class="cfg-row">
                             <div class="cfg-sw">
@@ -360,25 +636,120 @@
                     </div>
                 </div>
 
-                <!-- AI 配置 -->
-                <div class="card" :class="{open: fold.aiCfg}">
-                    <div class="card-h" @click="toggleFold('aiCfg')">
-                        <div class="ci"><el-icon><Cpu /></el-icon></div>
-                        <div class="grow"><h3>AI 配置</h3><div class="sub">{{ aiCfg.model ? `模型：${aiCfg.model}` : 'OpenAI 兼容接口，未配置时用内置规则识别' }}</div></div>
+                <!-- 整理分享（模块 B） -->
+                <div class="card sb-card-module" :class="{open: fold.libOrg}">
+                    <div class="card-h" @click="toggleFold('libOrg')">
+                        <div class="ci"><el-icon><FolderOpened /></el-icon></div>
+                        <div class="grow"><h3>整理分享</h3><div class="sub">扫描目录 → 刮削整理 → 生成永久分享 → 删源</div></div>
                         <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
                     </div>
-                    <div class="card-b" v-show="fold.aiCfg">
-                        <el-input v-model="aiCfg.api_url" placeholder="API URL（如 https://api.xxx.com/v1）" style="margin-bottom:10px"></el-input>
-                        <el-input v-model="aiCfg.api_key" :placeholder="aiCfg.api_key_masked || 'API Key'" show-password style="margin-bottom:10px"></el-input>
-                        <div class="inline-actions">
-                            <el-select v-model="aiCfg.model" filterable allow-create placeholder="模型（可手输）" style="flex:1;min-width:150px">
-                                <el-option v-for="m in aiModels" :key="m" :label="m" :value="m"></el-option>
-                            </el-select>
-                            <el-button round @click="loadAiModels" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
+                    <div class="card-b" v-show="fold.libOrg">
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">源目录（要整理的存量视频）</label>
+                            <div class="inline-actions" style="flex-wrap:wrap">
+                                <el-input v-model="libSources" type="textarea" :rows="3" placeholder="每行一个 cid 或绝对路径" style="width:100%"></el-input>
+                                <el-button round @click="openDirPicker('libSource', '', '选择源目录（追加到列表）')"><el-icon><FolderOpened /></el-icon>浏览添加源目录</el-button>
+                            </div>
                         </div>
-                        <div class="inline-actions" style="margin-top:10px">
-                            <el-button type="primary" round @click="saveAiCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
-                            <el-button round @click="testAi" :loading="loading">测试连接</el-button>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">视频根目录（整理后的作品放这里）</label>
+                            <div class="cfg-pick">
+                                <span class="cfg-val">{{ libLibraryCid ? (cidLabel(libLibraryCid) || libLibraryCid) : '未选择' }}</span>
+                                <el-button round @click="openDirPicker('libLibraryCid', libLibraryCid, '选择视频根目录')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
+                            </div>
+                            <div class="cfg-hint">在 115 上建「剧名 / Season N」文件夹并把文件移进去，再生成分享。与「入库与整理 → 转存与整理」里的目录 A / B 是两套独立配置。</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">作品目录名模板</label>
+                            <el-input v-model="libDirTemplate" placeholder="{title} ({year}) {tmdb-id}"></el-input>
+                            <div class="cfg-hint">魔法变量：{title} 标题 · {year} 年份 · {tmdb-id} TMDB 标记 · {quality} 画质 · {sxx}/{exx} 季/集号。默认渲染成「美人图 (2008) {tmdb-60192}」。</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">剧集文件名模板</label>
+                            <el-input v-model="libEpisodeTemplate" placeholder="{title} S{sxx}E{exx}【{quality}】"></el-input>
+                            <div class="cfg-hint">默认 {title} S{sxx}E{exx}【{quality}】，渲染成「无声的回响 S01E11【4K DV】.mkv」。</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">电影文件名模板</label>
+                            <el-input v-model="libMovieTemplate" placeholder="{title} ({year})【{quality}】"></el-input>
+                            <div class="cfg-hint">默认 {title} ({year})【{quality}】，渲染成「美人图 (2008)【1080p BluRay】.mkv」。</div>
+                        </div>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">预演模式</label>
+                                <el-switch v-model="libDryRun"></el-switch>
+                            </div>
+                            <div class="cfg-hint">默认关闭＝正式执行（真整理、真分享）。打开＝只生成计划不动网盘。</div>
+                        </div>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">分享成功后删除作品文件夹</label>
+                                <el-switch v-model="libDeleteAfter"></el-switch>
+                            </div>
+                            <div class="cfg-hint">关闭＝保留源文件（推荐）。打开＝生成分享后删掉作品文件夹，源文件一并删除。</div>
+                        </div>
+                        <div class="cfg-save-bar">
+                            <span class="cfg-hint" v-if="libCfgDirty">正在自动保存…</span>
+                            <el-button type="primary" round @click="saveLibraryCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
+                            <el-button round @click="runLibrary" :loading="loading"><el-icon><VideoPlay /></el-icon>{{ libDryRun ? '生成计划（预演）' : '开始整理' }}</el-button>
+                        </div>
+                        <div v-if="libResult" class="lib-result" v-loading="loading">
+                            <el-alert v-if="libResult.error" :title="libResult.error" type="error" :closable="false" style="margin-bottom:10px"></el-alert>
+                            <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:var(--text-secondary)">跳过 {{ libResult.skipped.length }}：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
+                            <div v-if="libResult.details && libResult.details.length">
+                                <div v-for="(d,i) in libResult.details" :key="i" class="lib-row">
+                                    <span class="lib-work">{{ d.work }}</span>
+                                    <a v-if="d.share_link" :href="d.share_link" target="_blank" class="lib-link">分享</a>
+                                    <span v-else-if="d.error" class="lib-err">失败</span>
+                                    <span v-else class="lib-ok">已分享</span>
+                                </div>
+                            </div>
+                            <div v-if="libResult.plan && libResult.plan.length" class="lib-plan">
+                                <div style="font-weight:600;margin:6px 0">预演（{{ libResult.plan.length }} 作品）：</div>
+                                <div v-for="(p,i) in libResult.plan" :key="i" class="lib-row">
+                                    <span class="lib-work">{{ p.work }}</span>
+                                    <span class="lib-files">{{ p.files.length }} 文件</span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 3：播放与 STRM ================= -->
+                <div class="sb-group" :class="{open: groupOpen.play}">
+                    <div class="sb-group-h" @click="toggleGroup('play')">
+                        <el-icon><VideoPlay /></el-icon>
+                        <span class="sb-group-t">播放与 STRM</span>
+                        <span class="sb-group-meta">{{ strmMode === 'redirect' ? '302 实时直链' : '直链写死' }} · {{ strmProbeEnabled ? '巡检开' : '巡检关' }}</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.play">
+
+                <!-- 播放来源 -->
+                <div class="card" :class="{open: fold.playSource}">
+                    <div class="card-h" @click="toggleFold('playSource')">
+                        <div class="ci"><el-icon><VideoPlay /></el-icon></div>
+                        <div class="grow"><h3>播放来源</h3><div class="sub">{{ playSourceLabel }}</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.playSource">
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">取链优先级</label>
+                            <el-radio-group v-model="playSource" @change="savePlaySource" class="ps-radio">
+                                <el-radio value="auto">自动</el-radio>
+                                <el-radio value="original">原链接</el-radio>
+                                <el-radio value="mine">我的分享</el-radio>
+                            </el-radio-group>
+                        </div>
+                        <div class="cfg-hint">{{ playSourceHint }}</div>
+                        <div class="cfg-hint">这里只管<b>播放时按什么顺序取直链</b>：不转存、不新建分享、不触发 115 分享审核。</div>
+                        <div class="cfg-hint">入库时是「转存到自己网盘」还是「直连原分享（不转存）」，由「入库与整理 → 转存与整理」里的<b>入库方式</b>决定。</div>
+                        <div class="cfg-hint">这是<b>全局默认</b>；媒体详情里可对单个作品单独指定，单条的设置优先。</div>
+                        <div class="cfg-save-bar">
+                            <el-button type="primary" round @click="savePlaySource" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
                         </div>
                     </div>
                 </div>
@@ -396,21 +767,450 @@
                             <el-radio value="direct">直链写死</el-radio>
                         </el-radio-group>
                         <el-input v-model="externalBaseUrl" placeholder="外部访问地址（留空自动探测）" clearable style="margin-bottom:10px"></el-input>
-                        <div style="margin-bottom:10px">
-                            <span class="sub">STRM 上传到 115：</span>
-                            <el-tag v-if="strmUploadCidText" size="small" type="success" effect="plain" round>已配 cid {{ strmUploadCidText }}</el-tag>
-                            <span v-else class="sub">未配置（在「概览」快捷处理里开启并选目录后记忆）</span>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">STRM 失效巡检</label>
+                                <el-switch v-model="strmProbeEnabled"></el-switch>
+                            </div>
+                            <div class="cfg-hint">{{ strmProbeEnabled ? '开：定时探活「不转存」入库的 STRM，来源分享失效就自动换源重建（Emby 侧无感）' : '关：不巡检失效来源' }}</div>
                         </div>
+                        <div class="cfg-row" v-if="strmProbeEnabled">
+                            <label class="cfg-lbl">巡检间隔（分钟）</label>
+                            <el-input-number v-model="strmProbeIntervalMin" :min="10" :max="1440" :step="10" size="small" controls-position="right" style="width:150px"></el-input-number>
+                        </div>
+                        <div class="cfg-hint">STRM 上传到 115 的开关与目录在「入库与整理 → 转存与整理」里配置。</div>
                         <div class="inline-actions">
                             <el-button type="primary" round @click="saveStrmMode" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
                             <el-button round @click="batchRegenerate" :loading="loading"><el-icon><Refresh /></el-icon>全部重生成</el-button>
                             <el-button round @click="syncStrmTo115" :loading="loading"><el-icon><Upload /></el-icon>巡检补传</el-button>
+                            <el-button round @click="probeStrmNow" :loading="strmProbeBusy"><el-icon><Search /></el-icon>立即巡检</el-button>
                         </div>
                         <div class="cfg-hint" v-if="strmSyncMsg">{{ strmSyncMsg }}</div>
+                        <div class="cfg-hint" v-if="strmProbeMsg">{{ strmProbeMsg }}</div>
                     </div>
                 </div>
 
-                <!-- WebDAV 服务 -->
+                <!-- STRM 文件 -->
+                <div class="card sb-card-module" :class="{open: fold.strmList}">
+                    <div class="card-h" @click="toggleFold('strmList')">
+                        <div class="ci"><el-icon><Folder /></el-icon></div>
+                        <div class="grow"><h3>STRM 文件</h3><div class="sub">共 {{ strmFiles.length }} 个</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.strmList">
+                        <div v-if="strmFiles.length === 0" class="empty-tip">暂无STRM文件</div>
+                        <div v-for="f in strmFiles" :key="f.name" class="strm-card">
+                            <div class="strm-card-main">
+                                <el-icon class="strm-card-icon"><VideoCamera /></el-icon>
+                                <div class="strm-card-info">
+                                    <div class="strm-card-name">{{ f.name }}</div>
+                                    <div class="strm-card-meta">{{ formatFileSize(f.size) }}</div>
+                                </div>
+                            </div>
+                            <div class="strm-card-actions">
+                                <el-button size="small" type="success" plain round @click="playLinkByName(f.name)"><el-icon><VideoPlay /></el-icon>播放</el-button>
+                                <el-button size="small" round @click="downloadStrm(f.path)"><el-icon><Download /></el-icon>下载</el-button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 4：AI 中心 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.ai}">
+                    <div class="sb-group-h" @click="toggleGroup('ai')">
+                        <el-icon><Cpu /></el-icon>
+                        <span class="sb-group-t">AI 中心</span>
+                        <span class="sb-group-meta">{{ aiCfg.model ? aiCfg.model : '未配置接口时用内置规则识别' }}</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.ai">
+
+                <!-- AI 中心：AI 接口 + TMDB + 改名入口 合成一张卡 -->
+                <div class="card" :class="{open: fold.aiCenter}">
+                    <div class="card-h" @click="toggleFold('aiCenter')">
+                        <div class="ci"><el-icon><Cpu /></el-icon></div>
+                        <div class="grow"><h3>AI 中心</h3><div class="sub">{{ aiCfg.model ? `模型：${aiCfg.model}` : '未配置接口时用内置规则识别' }}</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.aiCenter">
+                        <!-- ① 接口与模型 -->
+                        <div class="ai-sec-h">接口与模型</div>
+                        <div class="cfg-row">
+                            <el-input v-model="aiCfg.api_url" placeholder="API URL（如 https://api.xxx.com/v1）"></el-input>
+                            <el-input v-model="aiCfg.api_key" :placeholder="aiCfg.api_key_masked || 'API Key'" show-password></el-input>
+                            <div class="ai-model-line">
+                                <el-select v-model="aiCfg.model" filterable allow-create placeholder="模型（可手输）" style="flex:1;min-width:0">
+                                    <el-option v-for="m in aiModels" :key="m" :label="m" :value="m"></el-option>
+                                </el-select>
+                                <el-button round @click="loadAiModels" :loading="loading" title="拉取模型列表"><el-icon><Refresh /></el-icon></el-button>
+                            </div>
+                            <div class="ai-model-line">
+                                <span class="ai-k">对话模型</span>
+                                <el-select v-model="chatModel" filterable allow-create clearable @change="saveChatModel" placeholder="跟随上方模型" style="flex:1;min-width:0">
+                                    <el-option v-for="m in aiModels" :key="m" :label="m" :value="m"></el-option>
+                                </el-select>
+                            </div>
+                            <div class="inline-actions">
+                                <el-button type="primary" round @click="saveAiCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
+                                <el-button round @click="testAi" :loading="loading">测试连接</el-button>
+                            </div>
+                        </div>
+
+                        <!-- ② TMDB -->
+                        <div class="ai-sec-h">TMDB 识别与刮削</div>
+                        <div class="cfg-row">
+                            <div class="ai-model-line">
+                                <el-input v-model="tmdbCfg.api_key" :placeholder="tmdbCfg.api_key_masked || 'TMDB API Key'" show-password style="flex:1;min-width:0"></el-input>
+                                <el-switch v-model="tmdbCfg.enabled"></el-switch>
+                            </div>
+                            <el-input v-model="tmdbCfg.proxy" placeholder="HTTP 代理（可选）" clearable></el-input>
+                            <div class="inline-actions">
+                                <el-button type="primary" round @click="saveTmdbCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
+                                <el-button round @click="testTmdb" :loading="loading">测试</el-button>
+                            </div>
+                        </div>
+
+                        <!-- ③ 功能入口（紧凑单行） -->
+                        <div class="ai-sec-h">功能</div>
+                        <div class="ai-fn-list">
+                            <div class="ai-fn">
+                                <div class="ai-fn-main"><span class="ai-fn-t">辅助识别整理</span><span class="ai-fn-d">转存/整理时自动识别文件名并归档</span></div>
+                                <span class="ai-fn-state">{{ aiCfg.model ? '随上方模型' : '内置规则' }}</span>
+                            </div>
+                            <div class="ai-fn">
+                                <div class="ai-fn-main"><span class="ai-fn-t">按规则改名</span><span class="ai-fn-d">批量重命名 STRM 并同步媒体库</span></div>
+                                <el-button size="small" round @click="toggleAiRenameBox">{{ fold.aiRenameBox ? '收起' : '打开面板' }}</el-button>
+                            </div>
+                            <div class="ai-fn">
+                                <div class="ai-fn-main"><span class="ai-fn-t">AI 助手对话</span><span class="ai-fn-d">对话下达入库/改名/刮削指令，破坏性操作先确认</span></div>
+                                <el-button size="small" round type="primary" @click="goTab('chat')">进入</el-button>
+                            </div>
+                            <div class="ai-fn">
+                                <div class="ai-fn-main"><span class="ai-fn-t">追剧更新通知</span><span class="ai-fn-d">新集入库时通知 AI 会话{{ qqStatus.bound ? '与 QQ' : '' }}</span></div>
+                                <el-switch v-model="dramaNotify" size="small" @change="saveDramaNotify"></el-switch>
+                            </div>
+                        </div>
+
+                        <div v-show="fold.aiRenameBox" class="ai-rename-box">
+                            <div class="list-toolbar" style="margin-bottom:10px;flex-wrap:wrap">
+                                <el-select v-model="aiStatusFilter" placeholder="按状态" clearable @change="loadAiCandidates" style="width:120px">
+                                    <el-option label="已完成" value="completed"></el-option>
+                                    <el-option label="已分享" value="shared"></el-option>
+                                    <el-option label="全部" value=""></el-option>
+                                </el-select>
+                                <el-button round @click="loadAiCandidates" :loading="loading"><el-icon><Refresh /></el-icon>加载</el-button>
+                                <span class="toolbar-spacer"></span>
+                                <el-button type="primary" round @click="runAiRename" :loading="loading" :disabled="!aiSelection.length"><el-icon><MagicStick /></el-icon>改名{{ aiSelection.length ? `(${aiSelection.length})` : '' }}</el-button>
+                            </div>
+                            <el-table :data="aiCandidates" stripe max-height="260" class="links-table" @selection-change="s => aiSelection = s" v-loading="loading" size="small">
+                                <el-table-column type="selection" width="38"></el-table-column>
+                                <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="150"></el-table-column>
+                                <el-table-column prop="status" label="状态" width="76">
+                                    <template #default="s"><el-tag :type="getStatusType(s.row.status)" size="small" effect="dark" round>{{ getStatusText(s.row.status) }}</el-tag></template>
+                                </el-table-column>
+                            </el-table>
+                            <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="结果">
+                                <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
+                                    <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
+                                    <el-tag size="small" round>{{ catLabel(r.category) }}</el-tag>
+                                </div>
+                            </el-alert>
+                        </div>
+                    </div>
+                </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 5：监控与清理 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.monitor}">
+                    <div class="sb-group-h" @click="toggleGroup('monitor')">
+                        <el-icon><Aim /></el-icon>
+                        <span class="sb-group-t">监控与清理</span>
+                        <span class="sb-group-meta">盘搜{{ pansouCfg.enabled ? '开' : '停' }} · 违规{{ vioMonitorEnabled ? '开' : '停' }} · 清理{{ diskEnabled ? '开' : '停' }}</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.monitor">
+
+                <!-- 盘搜监控 -->
+                <div class="card sb-card-module" :class="{open: fold.pansouCfg}">
+                    <div class="card-h" @click="toggleFold('pansouCfg')">
+                        <div class="ci"><el-icon><Aim /></el-icon></div>
+                        <div class="grow"><h3>盘搜监控</h3><div class="sub">自动抓盘搜 115 分享并入库</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.pansouCfg">
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">启用自动监控</label>
+                                <el-switch v-model="pansouCfg.enabled"></el-switch>
+                            </div>
+                            <div class="cfg-hint">{{ pansouCfg.enabled ? '开：按间隔自动扫描盘搜并入库' : '关：仅可手动点「立即扫描」' }}</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">盘搜地址</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input v-model="pansouCfg.api_base" placeholder="http://localhost:8888" style="flex:1;min-width:180px"></el-input>
+                                <el-button round @click="testPansouConn" :loading="pansouBusy">测试连接</el-button>
+                            </div>
+                            <div class="cfg-hint">可填自建盘搜地址，如 http://192.168.1.100:8888（自建项目 github.com/fish2018/pansou）</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">盘搜账号密码（可选）</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input v-model="pansouCfg.auth_user" placeholder="用户名" style="flex:1;min-width:120px"></el-input>
+                                <el-input v-model="pansouCfg.auth_pass" type="password" placeholder="密码" show-password style="flex:1;min-width:120px"></el-input>
+                            </div>
+                            <div class="cfg-hint">自建实例开了 AUTH_ENABLED 才需要填；留空=免密访问</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">监控关键词（一行一个）</label>
+                            <el-input v-model="pansouKeywordsText" type="textarea" :rows="3" placeholder="例如：&#10;鬼吹灯&#10;庆余年"></el-input>
+                            <div class="cfg-hint">盘搜按这些关键词搜 115 分享；留空 = 按全量最新收录监控；每轮最多处理 10 条分享</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">监控间隔（秒）</label>
+                            <el-select v-model="pansouCfg.interval" style="width:140px">
+                                <el-option :value="60" label="每 1 分钟"></el-option>
+                                <el-option :value="300" label="每 5 分钟"></el-option>
+                                <el-option :value="600" label="每 10 分钟"></el-option>
+                                <el-option :value="1800" label="每 30 分钟"></el-option>
+                                <el-option :value="3600" label="每 1 小时"></el-option>
+                            </el-select>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">每关键词取多少条</label>
+                            <el-input-number v-model="pansouCfg.limit" :min="1" :max="50" controls-position="right" style="width:140px"></el-input-number>
+                            <div class="cfg-hint">按收录时间倒序取最新 N 条（默认 10）</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">作品年份范围</label>
+                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                                <el-input-number v-model="pansouCfg.min_year" :min="0" :max="2100" :controls="false" placeholder="下限" style="width:90px"></el-input-number>
+                                <span style="color:var(--text-secondary)">—</span>
+                                <el-input-number v-model="pansouCfg.max_year" :min="0" :max="2100" :controls="false" placeholder="上限" style="width:90px"></el-input-number>
+                            </div>
+                            <div class="cfg-hint">0 表示不限；年份从标题里提取，提取不到默认保留</div>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">名称黑名单（逗号分隔）</label>
+                            <el-input v-model="pansouBlacklistText" placeholder="例如：国语,720P"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">名称白名单（逗号分隔）</label>
+                            <el-input v-model="pansouWhitelistText" placeholder="留空=不限制；填了则必须命中其一"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">文件格式限制</label>
+                            <el-input v-model="pansouFormatsText" placeholder="留空=所有视频格式；例如 .mkv,.mp4"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">多版本策略</label>
+                            <el-select v-model="pansouCfg.version_strategy" style="width:180px">
+                                <el-option value="highest_quality" label="画质最高"></el-option>
+                                <el-option value="lowest_size" label="体积最小"></el-option>
+                                <el-option value="keep_both" label="两版都保留"></el-option>
+                            </el-select>
+                            <div class="cfg-hint">{{ pansouStrategyHint }}</div>
+                        </div>
+                        <div class="cfg-save-bar">
+                            <span class="cfg-hint" v-if="pansouStatus && pansouStatus.last_scan">上次扫描 {{ pansouStatus.last_scan }} · 候选 {{ pansouStatus.last_total }} · 入库 {{ pansouStatus.last_added }}</span>
+                            <span class="cfg-hint" v-else>尚未扫描</span>
+                            <el-button type="primary" round @click="savePansouCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
+                        </div>
+                        <div class="cfg-row" style="margin-top:10px">
+                            <div class="inline-actions" style="flex-wrap:wrap">
+                                <el-checkbox v-model="pansouDryRun">预演（不转存）</el-checkbox>
+                                <el-button round @click="scanPansouNow" :loading="pansouBusy"><el-icon><Aim /></el-icon>{{ pansouDryRun ? '预演扫描' : '立即扫描' }}</el-button>
+                                <el-button round @click="loadPansouResults" :loading="pansouBusy">查看结果</el-button>
+                            </div>
+                            <div class="cfg-hint" v-if="pansouStatus && pansouStatus.error" style="color:var(--danger)">{{ pansouStatus.error }}</div>
+                        </div>
+                        <div v-if="pansouResults.length" style="margin-top:8px;max-height:300px;overflow:auto">
+                            <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
+                                <div class="ps-row-top">
+                                    <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
+                                    <span class="ps-title">{{ r.note || r.share_code }}</span>
+                                </div>
+                                <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 违规清理（模块 C） -->
+                <div class="card sb-card-module" :class="{open: fold.cleanup}">
+                    <div class="card-h" @click="toggleFold('cleanup')">
+                        <div class="ci"><el-icon><Delete /></el-icon></div>
+                        <div class="grow"><h3>违规清理</h3><div class="sub">扫描并取消违规分享</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.cleanup">
+                        <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
+                            <el-checkbox v-model="cleanupDryRun">预演</el-checkbox>
+                            <el-checkbox v-model="cleanupExpiredToo">含过期</el-checkbox>
+                            <span class="toolbar-spacer"></span>
+                            <el-button type="primary" round @click="runCleanup" :loading="loading"><el-icon><Delete /></el-icon>{{ cleanupDryRun ? '预演' : '清理' }}</el-button>
+                            <el-button round @click="loadMyShares" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
+                        </div>
+                        <div class="sb-note">
+                            <el-switch v-model="vioMonitorEnabled" @change="saveVioMonitor" size="small" active-text="自动监控" inactive-text="自动监控关"></el-switch>
+                            <el-select v-model="vioMonitorInterval" @change="saveVioMonitor" size="small" style="width:110px;margin-left:8px">
+                                <el-option :value="60" label="每 1 分钟"></el-option>
+                                <el-option :value="300" label="每 5 分钟"></el-option>
+                                <el-option :value="1800" label="每 30 分钟"></el-option>
+                                <el-option :value="3600" label="每 1 小时"></el-option>
+                            </el-select>
+                            <el-button size="small" round @click="scanViolationsNow" :loading="loading" style="margin-left:8px">立即扫描</el-button>
+                        </div>
+                        <div class="sb-note" style="margin-top:6px">
+                            <el-switch v-model="autoCancelShares" @change="saveAutoCancel" size="small" active-text="允许自动取消分享" inactive-text="禁止自动取消分享"></el-switch>
+                            <span v-if="vioMonitorStatus && vioMonitorStatus.auto_cancel_reason" class="cfg-hint" style="margin-left:8px">{{ vioMonitorStatus.auto_cancel_reason }}</span>
+                        </div>
+                        <div v-if="vioMonitorStatus" class="sb-note" style="margin-top:6px">
+                            <span v-if="vioMonitorStatus.last_scan">上次扫描 {{ vioMonitorStatus.last_scan }} · 共 {{ vioMonitorStatus.last_total }} 条分享</span>
+                            <span v-else>尚未扫描</span>
+                            <span v-if="vioMonitorStatus.last_violations"> · 发现违规 {{ vioMonitorStatus.last_violations }} 条</span>
+                            <span v-if="vioMonitorStatus.canceled_total"> · 已自动取消 {{ vioMonitorStatus.canceled_total }} 条</span>
+                        </div>
+                        <div v-if="cleanupResult" v-loading="loading" style="margin:10px 0">
+                            <div v-if="cleanupResult.to_cancel && cleanupResult.to_cancel.length">
+                                <div style="font-weight:600;margin:8px 0">待清理 {{ cleanupResult.to_cancel.length }} 条</div>
+                                <div v-for="(s,i) in cleanupResult.to_cancel" :key="i" class="lib-row">
+                                    <span class="lib-work">{{ s.share_title }}</span>
+                                </div>
+                            </div>
+                            <div v-else-if="cleanupResult.to_cancel" style="color:var(--text-secondary)">没有需要清理的分享。</div>
+                        </div>
+                        <el-divider content-position="left">我的分享</el-divider>
+                        <el-table :data="myShares" stripe size="small" v-loading="loading" max-height="360">
+                            <el-table-column label="状态" width="80">
+                                <template #default="s"><el-tag :type="shareTagType(s.row)" size="small">{{ shareTagText(s.row) }}</el-tag></template>
+                            </el-table-column>
+                            <el-table-column prop="share_title" label="标题" show-overflow-tooltip min-width="160"></el-table-column>
+                            <el-table-column label="码" width="110">
+                                <template #default="s"><a :href="s.row.share_url" target="_blank">{{ s.row.share_code }}</a></template>
+                            </el-table-column>
+                        </el-table>
+                    </div>
+                </div>
+
+                <!-- 本地临时文件清理 -->
+                <div class="card sb-card-module" :class="{open: fold.diskClean}">
+                    <div class="card-h" @click="toggleFold('diskClean')">
+                        <div class="ci"><el-icon><Delete /></el-icon></div>
+                        <div class="grow">
+                            <h3>临时文件清理</h3>
+                            <div class="sub">{{ diskInfo ? `可清理 ${diskInfoCleanable} · 每 ${diskInfo.interval/3600} 小时自动` : '统计中…' }}</div>
+                        </div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.diskClean" v-loading="diskBusy">
+                        <div class="cfg-hint" style="margin-top:8px">
+                            播放是 302 直跳 115 CDN，<b>视频流不落本地磁盘</b>，不会占内存/硬盘。
+                            这里清的是运行期产生的垃圾：提取链接上传的 txt、导出的表格、删作品后残留的 STRM、以及不断增长的日志。
+                        </div>
+                        <div v-if="diskInfo" class="disk-usage">
+                            <div class="disk-row">
+                                <span class="disk-lbl">上传/导出（uploads）</span>
+                                <span class="disk-val">{{ diskInfo.uploads.files }} 个 · {{ humanSize(diskInfo.uploads.bytes) }}</span>
+                            </div>
+                            <div class="disk-row">
+                                <span class="disk-lbl">孤儿 STRM</span>
+                                <span class="disk-val">{{ diskInfo.strm.orphan }} 个 · {{ humanSize(diskInfo.strm.orphan_bytes) }}<span class="disk-dim">（共 {{ diskInfo.strm.files }} 个）</span></span>
+                            </div>
+                            <div class="disk-row">
+                                <span class="disk-lbl">运行日志</span>
+                                <span class="disk-val">{{ diskInfo.logs.files }} 个 · {{ humanSize(diskInfo.logs.bytes) }}<span class="disk-dim" v-if="diskInfo.logs.biggest">（{{ diskInfo.logs.biggest }} 最大）</span></span>
+                            </div>
+                            <div class="disk-row" v-if="diskInfo.cloud_tmp">
+                                <span class="disk-lbl">115 网盘暂存区</span>
+                                <span class="disk-val" :title="hasCloudTmp ? '转存落点里未被媒体库引用的残留副本' : ''">
+                                    {{ diskInfo.cloud_tmp.entries }} 条 · {{ humanSize(diskInfo.cloud_tmp.bytes) }}
+                                    <span class="disk-dim" v-if="diskInfo.cloud_tmp.error">（{{ diskInfo.cloud_tmp.error }}）</span>
+                                </span>
+                            </div>
+                            <div class="disk-row disk-total">
+                                <span class="disk-lbl">本次可释放</span>
+                                <span class="disk-val">{{ diskInfoCleanable }}</span>
+                            </div>
+                        </div>
+                        <div class="cfg-row" style="margin-top:10px">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">定时自动清理</label>
+                                <el-switch v-model="diskEnabled" @change="saveDiskSettings"></el-switch>
+                            </div>
+                            <div class="cfg-hint">{{ diskEnabled ? `每 ${diskIntervalHour} 小时自动清一次` : '已关闭：只能手动点「立即清理」' }}</div>
+                        </div>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">同时清理 115 网盘暂存区</label>
+                                <el-switch v-model="diskCloudTmp" @change="saveDiskSettings"></el-switch>
+                            </div>
+                            <div class="cfg-hint">
+                                默认关。开启后只删转存落点（target_cid）里<b>未被媒体库引用</b>的残留副本
+                                —— 已验证 fid 不在 share_links 记录的才会删，被引用的整条保留。
+                            </div>
+                        </div>
+                        <div class="cfg-row" v-if="diskEnabled">
+                            <label class="cfg-lbl">清理间隔（小时）</label>
+                            <el-input-number v-model="diskIntervalHour" :min="1" :max="168" :step="1" size="small" controls-position="right" style="width:130px" @change="saveDiskSettings"></el-input-number>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">上传文件保留（小时）</label>
+                            <el-input-number v-model="diskUploadKeep" :min="1" :max="720" :step="1" size="small" controls-position="right" style="width:130px" @change="saveDiskSettings"></el-input-number>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">日志超过就截断（MB）</label>
+                            <el-input-number v-model="diskLogMaxMb" :min="1" :max="1024" :step="1" size="small" controls-position="right" style="width:130px" @change="saveDiskSettings"></el-input-number>
+                        </div>
+                        <div class="inline-actions" style="margin-top:10px">
+                            <el-button round @click="runDiskClean(true)" :loading="diskBusy"><el-icon><Search /></el-icon>预演</el-button>
+                            <el-button type="primary" round @click="runDiskClean(false)" :loading="diskBusy"><el-icon><Delete /></el-icon>立即清理</el-button>
+                            <el-button round @click="loadDiskInfo" :loading="diskBusy"><el-icon><Refresh /></el-icon>刷新</el-button>
+                        </div>
+                        <div class="cfg-hint" v-if="diskMsg">{{ diskMsg }}</div>
+
+                        <el-divider content-position="left">播放直链缓存（防多人同播风控）</el-divider>
+                        <div class="cfg-hint">
+                            多人看同一集时，媒体库会并发发来多个播放请求。开启后同一集在有效期内<b>只向 115 取一次链</b>，
+                            其余请求复用结果（并发请求还会合并），避免重复取链触发风控。
+                        </div>
+                        <div class="cfg-row">
+                            <div class="cfg-sw">
+                                <label class="cfg-lbl">直链缓存</label>
+                                <el-switch v-model="playCacheEnabled" @change="savePlayCache"></el-switch>
+                            </div>
+                            <div class="cfg-hint" v-if="playCacheInfo">
+                                缓存 {{ playCacheInfo.entries }}/{{ playCacheInfo.max }} 条 ·
+                                命中 {{ playCacheInfo.hits }} 次 · 合并 {{ playCacheInfo.coalesced }} 次 ·
+                                累计省下 {{ playCacheInfo.saved_calls }} 次取链
+                            </div>
+                        </div>
+                        <div class="inline-actions">
+                            <el-button round @click="clearPlayCache" :loading="diskBusy"><el-icon><Delete /></el-icon>清空直链缓存</el-button>
+                            <el-button round @click="loadPlayCache" :loading="diskBusy"><el-icon><Refresh /></el-icon>刷新统计</el-button>
+                        </div>
+                    </div>
+                </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 6：存储与访问 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.storage}">
+                    <div class="sb-group-h" @click="toggleGroup('storage')">
+                        <el-icon><Connection /></el-icon>
+                        <span class="sb-group-t">存储与访问</span>
+                        <span class="sb-group-meta">本机{{ davServer.enabled ? '开' : '关' }} · 外部 {{ davConns.length }} 个</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.storage">
+
+                <!-- WebDAV 本机服务 -->
                 <div class="card" :class="{open: fold.davSrv}">
                     <div class="card-h" @click="toggleFold('davSrv')">
                         <div class="ci"><el-icon><Connection /></el-icon></div>
@@ -466,6 +1266,20 @@
                         <el-empty v-else description="还没有外部连接" :image-size="50"></el-empty>
                     </div>
                 </div>
+
+                    </div>
+                </div>
+
+                <!-- ================= 组 7：数据列表 ================= -->
+                <div class="sb-group" :class="{open: groupOpen.data}">
+                    <div class="sb-group-h" @click="toggleGroup('data')">
+                        <el-icon><List /></el-icon>
+                        <span class="sb-group-t">数据列表</span>
+                        <span class="sb-group-meta">链接 {{ totalLinks }} 条 · STRM {{ strmFiles.length }} 个</span>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="sb-group-b" v-show="groupOpen.data">
+
                 <!-- 链接列表 -->
                 <div class="card sb-card-module" :class="{open: fold.linkList}">
                     <div class="card-h" @click="toggleFold('linkList')">
@@ -540,309 +1354,12 @@
                     </div>
                 </div>
 
-                <!-- STRM 文件 -->
-                <div class="card sb-card-module" :class="{open: fold.strmList}">
-                    <div class="card-h" @click="toggleFold('strmList')">
-                        <div class="ci"><el-icon><Folder /></el-icon></div>
-                        <div class="grow"><h3>STRM 文件</h3><div class="sub">共 {{ strmFiles.length }} 个</div></div>
-                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                    </div>
-                    <div class="card-b" v-show="fold.strmList">
-                        <div v-if="strmFiles.length === 0" class="empty-tip">暂无STRM文件</div>
-                        <div v-for="f in strmFiles" :key="f.name" class="strm-card">
-                            <div class="strm-card-main">
-                                <el-icon class="strm-card-icon"><VideoCamera /></el-icon>
-                                <div class="strm-card-info">
-                                    <div class="strm-card-name">{{ f.name }}</div>
-                                    <div class="strm-card-meta">{{ formatFileSize(f.size) }}</div>
-                                </div>
-                            </div>
-                            <div class="strm-card-actions">
-                                <el-button size="small" type="success" plain round @click="playLinkByName(f.name)"><el-icon><VideoPlay /></el-icon>播放</el-button>
-                                <el-button size="small" round @click="downloadStrm(f.path)"><el-icon><Download /></el-icon>下载</el-button>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 整理分享（模块 B） -->
-                <div class="card sb-card-module" :class="{open: fold.libOrg}">
-                    <div class="card-h" @click="toggleFold('libOrg')">
-                        <div class="ci"><el-icon><FolderOpened /></el-icon></div>
-                        <div class="grow"><h3>整理分享</h3><div class="sub">扫描目录 → 刮削整理 → 生成永久分享 → 删源</div></div>
-                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                    </div>
-                    <div class="card-b" v-show="fold.libOrg">
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">源目录（要整理的存量视频）</label>
-                            <div class="inline-actions" style="flex-wrap:wrap">
-                                <el-input v-model="libSources" type="textarea" :rows="3" placeholder="每行一个 cid 或绝对路径" style="width:100%"></el-input>
-                                <el-button round @click="openDirPicker('libSource', '', '选择源目录（追加到列表）')"><el-icon><FolderOpened /></el-icon>浏览添加源目录</el-button>
-                            </div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">视频根目录（整理后的作品放这里）</label>
-                            <div class="cfg-pick">
-                                <span class="cfg-val">{{ libLibraryCid ? (cidLabel(libLibraryCid) || libLibraryCid) : '未选择' }}</span>
-                                <el-button round @click="openDirPicker('libLibraryCid', libLibraryCid, '选择视频根目录')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
-                            </div>
-                            <div class="cfg-hint">在 115 上建「剧名 / Season N」文件夹并把文件移进去，再生成分享。与上面的「转存目录 A / 整理目标目录 B」是两套独立配置。</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">作品目录名模板</label>
-                            <el-input v-model="libDirTemplate" placeholder="{title} ({year}) {tmdb-id}"></el-input>
-                            <div class="cfg-hint">魔法变量：{title} 标题 · {year} 年份 · {tmdb-id} TMDB 标记 · {quality} 画质 · {sxx}/{exx} 季/集号。默认渲染成「美人图 (2008) {tmdb-60192}」。</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">剧集文件名模板</label>
-                            <el-input v-model="libEpisodeTemplate" placeholder="{title} S{sxx}E{exx}【{quality}】"></el-input>
-                            <div class="cfg-hint">默认 {title} S{sxx}E{exx}【{quality}】，渲染成「无声的回响 S01E11【4K DV】.mkv」。</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">电影文件名模板</label>
-                            <el-input v-model="libMovieTemplate" placeholder="{title} ({year})【{quality}】"></el-input>
-                            <div class="cfg-hint">默认 {title} ({year})【{quality}】，渲染成「美人图 (2008)【1080p BluRay】.mkv」。</div>
-                        </div>
-                        <div class="cfg-row">
-                            <div class="cfg-sw">
-                                <label class="cfg-lbl">预演模式</label>
-                                <el-switch v-model="libDryRun"></el-switch>
-                            </div>
-                            <div class="cfg-hint">默认关闭＝正式执行（真整理、真分享）。打开＝只生成计划不动网盘。</div>
-                        </div>
-                        <div class="cfg-row">
-                            <div class="cfg-sw">
-                                <label class="cfg-lbl">分享成功后删除作品文件夹</label>
-                                <el-switch v-model="libDeleteAfter"></el-switch>
-                            </div>
-                            <div class="cfg-hint">关闭＝保留源文件（推荐）。打开＝生成分享后删掉作品文件夹，源文件一并删除。</div>
-                        </div>
-                        <div class="cfg-save-bar">
-                            <span class="cfg-hint" v-if="libCfgDirty">正在自动保存…</span>
-                            <el-button type="primary" round @click="saveLibraryCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
-                            <el-button round @click="runLibrary" :loading="loading"><el-icon><VideoPlay /></el-icon>{{ libDryRun ? '生成计划（预演）' : '开始整理' }}</el-button>
-                        </div>
-                        <div v-if="libResult" class="lib-result" v-loading="loading">
-                            <el-alert v-if="libResult.error" :title="libResult.error" type="error" :closable="false" style="margin-bottom:10px"></el-alert>
-                            <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:var(--text-secondary)">跳过 {{ libResult.skipped.length }}：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
-                            <div v-if="libResult.details && libResult.details.length">
-                                <div v-for="(d,i) in libResult.details" :key="i" class="lib-row">
-                                    <span class="lib-work">{{ d.work }}</span>
-                                    <a v-if="d.share_link" :href="d.share_link" target="_blank" class="lib-link">分享</a>
-                                    <span v-else-if="d.error" class="lib-err">失败</span>
-                                    <span v-else class="lib-ok">已分享</span>
-                                </div>
-                            </div>
-                            <div v-if="libResult.plan && libResult.plan.length" class="lib-plan">
-                                <div style="font-weight:600;margin:6px 0">预演（{{ libResult.plan.length }} 作品）：</div>
-                                <div v-for="(p,i) in libResult.plan" :key="i" class="lib-row">
-                                    <span class="lib-work">{{ p.work }}</span>
-                                    <span class="lib-files">{{ p.files.length }} 文件</span>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 违规清理（模块 C） -->
-                <div class="card sb-card-module" :class="{open: fold.cleanup}">
-                    <div class="card-h" @click="toggleFold('cleanup')">
-                        <div class="ci"><el-icon><Delete /></el-icon></div>
-                        <div class="grow"><h3>违规清理</h3><div class="sub">扫描并取消违规分享</div></div>
-                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                    </div>
-                    <div class="card-b" v-show="fold.cleanup">
-                        <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
-                            <el-checkbox v-model="cleanupDryRun">预演</el-checkbox>
-                            <el-checkbox v-model="cleanupExpiredToo">含过期</el-checkbox>
-                            <span class="toolbar-spacer"></span>
-                            <el-button type="primary" round @click="runCleanup" :loading="loading"><el-icon><Delete /></el-icon>{{ cleanupDryRun ? '预演' : '清理' }}</el-button>
-                            <el-button round @click="loadMyShares" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
-                        </div>
-                        <div class="sb-note">
-                            <el-switch v-model="vioMonitorEnabled" @change="saveVioMonitor" size="small" active-text="自动监控" inactive-text="自动监控关"></el-switch>
-                            <el-select v-model="vioMonitorInterval" @change="saveVioMonitor" size="small" style="width:110px;margin-left:8px">
-                                <el-option :value="60" label="每 1 分钟"></el-option>
-                                <el-option :value="300" label="每 5 分钟"></el-option>
-                                <el-option :value="1800" label="每 30 分钟"></el-option>
-                                <el-option :value="3600" label="每 1 小时"></el-option>
-                            </el-select>
-                            <el-button size="small" round @click="scanViolationsNow" :loading="loading" style="margin-left:8px">立即扫描</el-button>
-                        </div>
-                        <div class="sb-note" style="margin-top:6px">
-                            <el-switch v-model="autoCancelShares" @change="saveAutoCancel" size="small" active-text="允许自动取消分享" inactive-text="禁止自动取消分享"></el-switch>
-                            <span v-if="vioMonitorStatus && vioMonitorStatus.auto_cancel_reason" class="cfg-hint" style="margin-left:8px">{{ vioMonitorStatus.auto_cancel_reason }}</span>
-                        </div>
-                        <div v-if="vioMonitorStatus" class="sb-note" style="margin-top:6px">
-                            <span v-if="vioMonitorStatus.last_scan">上次扫描 {{ vioMonitorStatus.last_scan }} · 共 {{ vioMonitorStatus.last_total }} 条分享</span>
-                            <span v-else>尚未扫描</span>
-                            <span v-if="vioMonitorStatus.last_violations"> · 发现违规 {{ vioMonitorStatus.last_violations }} 条</span>
-                            <span v-if="vioMonitorStatus.canceled_total"> · 已自动取消 {{ vioMonitorStatus.canceled_total }} 条</span>
-                        </div>
-                        <div v-if="cleanupResult" v-loading="loading" style="margin:10px 0">
-                            <div v-if="cleanupResult.to_cancel && cleanupResult.to_cancel.length">
-                                <div style="font-weight:600;margin:8px 0">待清理 {{ cleanupResult.to_cancel.length }} 条</div>
-                                <div v-for="(s,i) in cleanupResult.to_cancel" :key="i" class="lib-row">
-                                    <span class="lib-work">{{ s.share_title }}</span>
-                                </div>
-                            </div>
-                            <div v-else-if="cleanupResult.to_cancel" style="color:var(--text-secondary)">没有需要清理的分享。</div>
-                        </div>
-                        <el-divider content-position="left">我的分享</el-divider>
-                        <el-table :data="myShares" stripe size="small" v-loading="loading" max-height="360">
-                            <el-table-column label="状态" width="80">
-                                <template #default="s"><el-tag :type="shareTagType(s.row)" size="small">{{ shareTagText(s.row) }}</el-tag></template>
-                            </el-table-column>
-                            <el-table-column prop="share_title" label="标题" show-overflow-tooltip min-width="160"></el-table-column>
-                            <el-table-column label="码" width="110">
-                                <template #default="s"><a :href="s.row.share_url" target="_blank">{{ s.row.share_code }}</a></template>
-                            </el-table-column>
-                        </el-table>
-                    </div>
-                </div>
-
-                <!-- AI 改名 -->
-                <div class="card sb-card-module" :class="{open: fold.aiRun}">
-                    <div class="card-h" @click="toggleFold('aiRun')">
-                        <div class="ci"><el-icon><EditPen /></el-icon></div>
-                        <div class="grow"><h3>AI 改名</h3><div class="sub">识别 标题/年份/季集 并重命名归档</div></div>
-                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                    </div>
-                    <div class="card-b" v-show="fold.aiRun">
-                        <div class="list-toolbar" style="margin-bottom:12px;flex-wrap:wrap">
-                            <el-select v-model="aiStatusFilter" placeholder="按状态" clearable @change="loadAiCandidates" style="width:130px">
-                                <el-option label="已完成" value="completed"></el-option>
-                                <el-option label="已分享" value="shared"></el-option>
-                                <el-option label="全部" value=""></el-option>
-                            </el-select>
-                            <el-button round @click="loadAiCandidates" :loading="loading"><el-icon><Refresh /></el-icon>加载</el-button>
-                            <span class="toolbar-spacer"></span>
-                            <el-button type="primary" round @click="runAiRename" :loading="loading" :disabled="!aiSelection.length"><el-icon><MagicStick /></el-icon>改名{{ aiSelection.length ? `(${aiSelection.length})` : '' }}</el-button>
-                        </div>
-                        <el-table :data="aiCandidates" stripe max-height="360" class="links-table" @selection-change="s => aiSelection = s" v-loading="loading" size="small">
-                            <el-table-column type="selection" width="40"></el-table-column>
-                            <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="180"></el-table-column>
-                            <el-table-column prop="status" label="状态" width="80">
-                                <template #default="s"><el-tag :type="getStatusType(s.row.status)" size="small" effect="dark" round>{{ getStatusText(s.row.status) }}</el-tag></template>
-                            </el-table-column>
-                        </el-table>
-                        <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="结果">
-                            <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
-                                <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
-                                <el-tag size="small" round>{{ catLabel(r.category) }}</el-tag>
-                            </div>
-                        </el-alert>
-                    </div>
-                </div>
-                <!-- 盘搜监控 -->
-                <div class="card sb-card-module" :class="{open: fold.pansouCfg}">
-                    <div class="card-h" @click="toggleFold('pansouCfg')">
-                        <div class="ci"><el-icon><Aim /></el-icon></div>
-                        <div class="grow"><h3>盘搜监控</h3><div class="sub">自动抓盘搜 115 分享并入库</div></div>
-                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                    </div>
-                    <div class="card-b" v-show="fold.pansouCfg">
-                        <div class="cfg-row">
-                            <div class="cfg-sw">
-                                <label class="cfg-lbl">启用自动监控</label>
-                                <el-switch v-model="pansouCfg.enabled"></el-switch>
-                            </div>
-                            <div class="cfg-hint">{{ pansouCfg.enabled ? '开：按间隔自动扫描盘搜并入库' : '关：仅可手动点「立即扫描」' }}</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">盘搜地址</label>
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                <el-input v-model="pansouCfg.api_base" placeholder="http://localhost:8888" style="flex:1;min-width:180px"></el-input>
-                                <el-button round @click="testPansouConn" :loading="pansouBusy">测试连接</el-button>
-                            </div>
-                            <div class="cfg-hint">可填自建盘搜地址，如 http://192.168.1.100:8888（自建项目 github.com/fish2018/pansou）</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">盘搜账号密码（可选）</label>
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                <el-input v-model="pansouCfg.auth_user" placeholder="用户名" style="flex:1;min-width:120px"></el-input>
-                                <el-input v-model="pansouCfg.auth_pass" type="password" placeholder="密码" show-password style="flex:1;min-width:120px"></el-input>
-                            </div>
-                            <div class="cfg-hint">自建实例开了 AUTH_ENABLED 才需要填；留空=免密访问</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">监控关键词（一行一个）</label>
-                            <el-input v-model="pansouKeywordsText" type="textarea" :rows="3" placeholder="例如：&#10;鬼吹灯&#10;庆余年"></el-input>
-                            <div class="cfg-hint">盘搜按这些关键词搜 115 分享；每轮最多处理 10 条分享</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">监控间隔（秒）</label>
-                            <el-select v-model="pansouCfg.interval" style="width:140px">
-                                <el-option :value="60" label="每 1 分钟"></el-option>
-                                <el-option :value="300" label="每 5 分钟"></el-option>
-                                <el-option :value="600" label="每 10 分钟"></el-option>
-                                <el-option :value="1800" label="每 30 分钟"></el-option>
-                                <el-option :value="3600" label="每 1 小时"></el-option>
-                            </el-select>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">每关键词取多少条</label>
-                            <el-input-number v-model="pansouCfg.limit" :min="1" :max="50" controls-position="right" style="width:140px"></el-input-number>
-                            <div class="cfg-hint">按收录时间倒序取最新 N 条（默认 10）</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">作品年份范围</label>
-                            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                <el-input-number v-model="pansouCfg.min_year" :min="0" :max="2100" :controls="false" placeholder="下限" style="width:90px"></el-input-number>
-                                <span style="color:var(--text-secondary)">—</span>
-                                <el-input-number v-model="pansouCfg.max_year" :min="0" :max="2100" :controls="false" placeholder="上限" style="width:90px"></el-input-number>
-                            </div>
-                            <div class="cfg-hint">0 表示不限；年份从标题里提取，提取不到默认保留</div>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">名称黑名单（逗号分隔）</label>
-                            <el-input v-model="pansouBlacklistText" placeholder="例如：国语,720P"></el-input>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">名称白名单（逗号分隔）</label>
-                            <el-input v-model="pansouWhitelistText" placeholder="留空=不限制；填了则必须命中其一"></el-input>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">文件格式限制</label>
-                            <el-input v-model="pansouFormatsText" placeholder="留空=所有视频格式；例如 .mkv,.mp4"></el-input>
-                        </div>
-                        <div class="cfg-row">
-                            <label class="cfg-lbl">多版本策略</label>
-                            <el-select v-model="pansouCfg.version_strategy" style="width:180px">
-                                <el-option value="highest_quality" label="画质最高"></el-option>
-                                <el-option value="lowest_size" label="体积最小"></el-option>
-                                <el-option value="keep_both" label="两版都保留"></el-option>
-                            </el-select>
-                            <div class="cfg-hint">{{ pansouStrategyHint }}</div>
-                        </div>
-                        <div class="cfg-save-bar">
-                            <span class="cfg-hint" v-if="pansouStatus && pansouStatus.last_scan">上次扫描 {{ pansouStatus.last_scan }} · 候选 {{ pansouStatus.last_total }} · 入库 {{ pansouStatus.last_added }}</span>
-                            <span class="cfg-hint" v-else>尚未扫描</span>
-                            <el-button type="primary" round @click="savePansouCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
-                        </div>
-                        <div class="cfg-row" style="margin-top:10px">
-                            <div class="inline-actions" style="flex-wrap:wrap">
-                                <el-checkbox v-model="pansouDryRun">预演（不转存）</el-checkbox>
-                                <el-button round @click="scanPansouNow" :loading="pansouBusy"><el-icon><Aim /></el-icon>{{ pansouDryRun ? '预演扫描' : '立即扫描' }}</el-button>
-                                <el-button round @click="loadPansouResults" :loading="pansouBusy">查看结果</el-button>
-                            </div>
-                            <div class="cfg-hint" v-if="pansouStatus && pansouStatus.error" style="color:var(--danger)">{{ pansouStatus.error }}</div>
-                        </div>
-                        <div v-if="pansouResults.length" style="margin-top:8px;max-height:300px;overflow:auto">
-                            <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
-                                <div class="ps-row-top">
-                                    <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
-                                    <span class="ps-title">{{ r.note || r.share_code }}</span>
-                                </div>
-                                <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
-                            </div>
-                        </div>
                     </div>
                 </div>
             </aside>
         </main>
 
-        <!-- 底部悬浮导航：媒体库 / 添加链接 -->
+        <!-- 底部悬浮导航：媒体库 / 添加链接 / 追剧 / AI 助手 -->
         <nav class="bottom-nav">
             <button class="bn-item" :class="{on: activeTab==='media'}" @click="goTab('media')">
                 <el-icon><Film /></el-icon><span>媒体库</span>
@@ -850,586 +1367,16 @@
             <button class="bn-item" :class="{on: activeTab==='dashboard'}" @click="goTab('dashboard')">
                 <el-icon><icon-link /></el-icon><span>添加链接</span>
             </button>
+            <button class="bn-item" :class="{on: activeTab==='calendar'}" @click="goTab('calendar')">
+                <el-icon><calendar /></el-icon><span>追剧</span>
+            </button>
+            <button class="bn-item" :class="{on: activeTab==='history'}" @click="goTab('history'); loadHistory()">
+                <el-icon><Clock /></el-icon><span>历史</span>
+            </button>
+            <button class="bn-item" :class="{on: activeTab==='chat'}" @click="goTab('chat')">
+                <el-icon><chatdotround /></el-icon><span>AI 助手</span>
+            </button>
         </nav>
-
-        <!-- 移动端配置抽屉：侧栏同一份内容塞进 drawer（≤1024px 时 header 齿轮唤起） -->
-        <el-drawer v-model="drawerVisible" title="配置" direction="rtl" size="88%" class="sb-drawer" destroy-on-close>
-            <div class="sb-drawer-body">
-                <aside class="app-sidebar">
-                    <div class="card" :class="{open: fold.login}">
-                        <div class="card-h" @click="toggleFold('login')">
-                            <div class="ci"><el-icon><Lock /></el-icon></div>
-                            <div class="grow"><h3>115 账号</h3><div class="sub">{{ authStatus.logged_in ? `已登录：${userName}` : '未登录' }}</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.login">
-                            <div class="login-grid">
-                                <div class="login-card">
-                                    <div class="card-header"><el-icon :size="22"><Iphone /></el-icon><h3>扫码登录</h3></div>
-                                    <div class="qrcode-wrapper">
-                                        <div v-if="qrcodeImage" class="qrcode-box" :class="{'is-waiting': qrcodeStatus === 'waiting', 'is-scanned': qrcodeStatus === 'scanned'}">
-                                            <img :src="qrcodeImage" alt="登录二维码" class="qrcode-image">
-                                            <div class="qrcode-overlay" v-if="qrcodeStatus !== 'waiting'">
-                                                <div class="overlay-inner">
-                                                    <el-tag :type="qrcodeStatusType" size="large" effect="dark" round>{{ qrcodeStatusText }}</el-tag>
-                                                    <el-button v-if="['expired', 'canceled', 'failed'].includes(qrcodeStatus)" type="primary" size="small" round @click="getQrcode" style="margin-top: 12px;"><el-icon><Refresh /></el-icon>刷新</el-button>
-                                                </div>
-                                            </div>
-                                        </div>
-                                        <div v-else class="qrcode-placeholder"><el-icon :size="48"><Camera /></el-icon><p>点击获取二维码</p></div>
-                                    </div>
-                                    <el-button type="primary" @click="getQrcode" :loading="loading" round class="login-btn"><el-icon><Refresh /></el-icon>获取二维码</el-button>
-                                </div>
-                                <div class="login-card">
-                                    <div class="card-header"><el-icon :size="22"><Document /></el-icon><h3>Cookie 登录</h3></div>
-                                    <el-form label-position="top" class="cookie-form">
-                                        <el-form-item label="Cookie"><el-input v-model="cookieInput" type="textarea" :rows="5" placeholder="请输入115网盘Cookie"></el-input></el-form-item>
-                                        <el-button type="primary" @click="loginByCookie" :loading="loading" round class="login-btn"><el-icon><Check /></el-icon>登录</el-button>
-                                    </el-form>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="card" :class="{open: fold.tmdbCfg}">
-                        <div class="card-h" @click="toggleFold('tmdbCfg')">
-                            <div class="ci"><el-icon><icon-picture /></el-icon></div>
-                            <div class="grow"><h3>TMDB 识别与刮削</h3><div class="sub">{{ tmdbCfg.api_key_set ? (tmdbCfg.enabled ? '已启用' : '未启用') : '未配置 Key' }}</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.tmdbCfg">
-                            <div class="inline-actions" style="margin-bottom:10px">
-                                <el-input v-model="tmdbCfg.api_key" :placeholder="tmdbCfg.api_key_masked || 'TMDB API Key'" show-password style="flex:1;min-width:180px"></el-input>
-                                <el-switch v-model="tmdbCfg.enabled" active-text="启用"></el-switch>
-                            </div>
-                            <el-input v-model="tmdbCfg.proxy" placeholder="HTTP 代理" clearable style="margin-bottom:10px"></el-input>
-                            <div class="inline-actions">
-                                <el-button type="primary" round @click="saveTmdbCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
-                                <el-button round @click="testTmdb" :loading="loading">测试</el-button>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- 转存与整理（添加链接流程的目录 / 开关配置，持久化） -->
-                    <div class="card" :class="{open: fold.transCfg}">
-                        <div class="card-h" @click="toggleFold('transCfg')">
-                            <div class="ci"><el-icon><Folder /></el-icon></div>
-                            <div class="grow"><h3>转存与整理</h3><div class="sub">添加链接时的目录选择与处理开关，改完点保存</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.transCfg">
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">转存目录（A）</label>
-                                <div class="cfg-pick">
-                                    <span class="cfg-val">{{ selectedTargetCid && selectedTargetCid.length ? cidLabel(selectedTargetCid[selectedTargetCid.length-1]) : '根目录（默认）' }}</span>
-                                    <el-button size="small" @click="openDirPicker('targetCid', selectedTargetCid && selectedTargetCid.length ? selectedTargetCid[selectedTargetCid.length-1] : '', '选择转存目录（A）')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
-                                    <el-button size="small" text @click="clearTargetCid" v-if="selectedTargetCid && selectedTargetCid.length">清空</el-button>
-                                </div>
-                            </div>
-                            <div class="cfg-row">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">转存后自动刮削整理并分享</label>
-                                    <el-switch v-model="autoOrganize"></el-switch>
-                                </div>
-                                <div class="cfg-hint">{{ autoOrganize ? '开：转存后自动刮削 → 整理到目录 B → 生成分享' : '关：只转存并分享，不刮削不整理' }}</div>
-                            </div>
-                            <div class="cfg-row" v-if="autoOrganize">
-                                <label class="cfg-lbl">整理目标目录（B）</label>
-                                <div class="cfg-pick">
-                                    <span class="cfg-val">{{ selectedLibraryCid && selectedLibraryCid.length ? cidLabel(selectedLibraryCid[selectedLibraryCid.length-1]) : '未选择（不整理）' }}</span>
-                                    <el-button size="small" @click="openDirPicker('libraryCid', selectedLibraryCid && selectedLibraryCid.length ? selectedLibraryCid[selectedLibraryCid.length-1] : '', '选择整理目标目录（B）')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
-                                </div>
-                            </div>
-                            <div class="cfg-row" v-if="autoOrganize">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">整目录分享</label>
-                                    <el-switch v-model="shareAsFolder"></el-switch>
-                                </div>
-                                <div class="cfg-hint">{{ shareAsFolder ? '开：逐集预审剔除违规集，同作品只产生一条分享' : '关：逐文件分享（每个文件一条分享）' }}</div>
-                            </div>
-                            <div class="cfg-row" v-if="autoOrganize">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">保留网盘源文件</label>
-                                    <el-switch v-model="keepSource"></el-switch>
-                                </div>
-                                <div class="cfg-hint">{{ keepSource ? '开：保留源文件（推荐，删源后播放会失效）' : '关：分享成功后删除源文件' }}</div>
-                            </div>
-                            <div class="cfg-row" v-if="autoOrganize">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">STRM 同步上传到 115</label>
-                                    <el-switch v-model="strmUpload115"></el-switch>
-                                </div>
-                                <div class="cfg-hint">{{ strmUpload115 ? '开：STRM 同时上传到 115 指定目录' : '关：STRM 仅存本地' }}</div>
-                                <div class="cfg-pick" v-if="strmUpload115">
-                                    <span class="cfg-val">{{ selectedStrmUploadCid && selectedStrmUploadCid.length ? cidLabel(selectedStrmUploadCid[selectedStrmUploadCid.length-1]) : '未选择 STRM 根目录' }}</span>
-                                    <el-button size="small" @click="openDirPicker('strmUploadCid', selectedStrmUploadCid && selectedStrmUploadCid.length ? selectedStrmUploadCid[selectedStrmUploadCid.length-1] : '', '选择 115 上的 STRM 根目录')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
-                                </div>
-                            </div>
-                            <div class="cfg-save-bar">
-                            <span class="cfg-hint" v-if="transCfgDirty">有未保存的修改</span>
-                            <el-button type="primary" round @click="saveTransCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
-                        </div>
-                        </div>
-                    </div>
-
-                    <div class="card" :class="{open: fold.aiCfg}">
-                        <div class="card-h" @click="toggleFold('aiCfg')">
-                            <div class="ci"><el-icon><Cpu /></el-icon></div>
-                            <div class="grow"><h3>AI 配置</h3><div class="sub">{{ aiCfg.model ? `模型：${aiCfg.model}` : '未配置时用规则识别' }}</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.aiCfg">
-                            <el-input v-model="aiCfg.api_url" placeholder="API URL" style="margin-bottom:10px"></el-input>
-                            <el-input v-model="aiCfg.api_key" :placeholder="aiCfg.api_key_masked || 'API Key'" show-password style="margin-bottom:10px"></el-input>
-                            <div class="inline-actions">
-                                <el-select v-model="aiCfg.model" filterable allow-create placeholder="模型" style="flex:1"><el-option v-for="m in aiModels" :key="m" :label="m" :value="m"></el-option></el-select>
-                                <el-button round @click="loadAiModels" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
-                            </div>
-                            <div class="inline-actions" style="margin-top:10px">
-                                <el-button type="primary" round @click="saveAiCfg" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
-                                <el-button round @click="testAi" :loading="loading">测试</el-button>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="card" :class="{open: fold.strmMode}">
-                        <div class="card-h" @click="toggleFold('strmMode')">
-                            <div class="ci"><el-icon><VideoPlay /></el-icon></div>
-                            <div class="grow"><h3>播放与 STRM</h3><div class="sub">{{ strmMode === 'redirect' ? '302 实时直链' : '直链写死' }}</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.strmMode">
-                            <el-radio-group v-model="strmModeEdit" style="margin-bottom:10px">
-                                <el-radio value="redirect">302 实时直链</el-radio>
-                                <el-radio value="direct">直链写死</el-radio>
-                            </el-radio-group>
-                            <el-input v-model="externalBaseUrl" placeholder="外部访问地址（留空自动探测）" clearable style="margin-bottom:10px"></el-input>
-                            <div class="inline-actions">
-                                <el-button type="primary" round @click="saveStrmMode" :loading="loading"><el-icon><Check /></el-icon>保存</el-button>
-                                <el-button round @click="batchRegenerate" :loading="loading"><el-icon><Refresh /></el-icon>全部重生成</el-button>
-                                <el-button round @click="syncStrmTo115" :loading="loading"><el-icon><Upload /></el-icon>巡检补传</el-button>
-                            </div>
-                            <div class="cfg-hint" v-if="strmSyncMsg">{{ strmSyncMsg }}</div>
-                        </div>
-                    </div>
-                    <div class="card" :class="{open: fold.davSrv}">
-                        <div class="card-h" @click="toggleFold('davSrv')">
-                            <div class="ci"><el-icon><Connection /></el-icon></div>
-                            <div class="grow"><h3>本机 WebDAV 服务</h3><div class="sub">{{ davServer.enabled ? '已开启' : '已关闭' }}</div></div>
-                            <el-switch v-model="davServer.enabled" @click.stop @change="saveDavEnabled" style="margin-right:8px"></el-switch>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.davSrv">
-                            <div class="dav-url-box"><div class="dav-url">{{ davServer.url_hint }}</div><el-button size="small" round @click="copyText(davServer.url_hint)"><el-icon><CopyDocument /></el-icon></el-button></div>
-                            <div class="inline-actions" style="margin:10px 0">
-                                <el-input v-model="davServer.user" placeholder="账号" style="width:45%"></el-input>
-                                <el-input v-model="davServer.password" placeholder="密码" show-password style="width:45%"></el-input>
-                                <el-button type="primary" round @click="saveDavServer" :loading="loading"><el-icon><Check /></el-icon></el-button>
-                            </div>
-                        </div>
-                    </div>
-                    <div class="card" :class="{open: fold.davConn}">
-                        <div class="card-h" @click="toggleFold('davConn')">
-                            <div class="ci"><el-icon><icon-link /></el-icon></div>
-                            <div class="grow"><h3>外部 WebDAV 连接</h3><div class="sub">{{ davConns.length ? `${davConns.length} 个连接` : '连接 NAS / OpenList' }}</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.davConn">
-                            <el-input v-model="davForm.name" placeholder="名称" style="margin-bottom:8px"></el-input>
-                            <el-input v-model="davForm.url" placeholder="http://ip:port/dav" style="margin-bottom:8px"></el-input>
-                            <div class="inline-actions" style="margin-bottom:8px">
-                                <el-input v-model="davForm.username" placeholder="账号" style="width:50%"></el-input>
-                                <el-input v-model="davForm.password" placeholder="密码" show-password style="width:50%"></el-input>
-                            </div>
-                            <el-button type="primary" round @click="addDavConn" :loading="loading" style="width:100%"><el-icon><Plus /></el-icon>添加连接</el-button>
-                            <div class="dav-conn-list" v-if="davConns.length" style="margin-top:10px">
-                                <div v-for="c in davConns" :key="c.id" class="dav-conn-item">
-                                    <div class="dav-conn-info"><b>{{ c.name }}</b><span class="dav-conn-url">{{ c.url }}</span></div>
-                                    <div class="dav-conn-actions">
-                                        <el-button size="small" round @click="testDavConn(c)" :loading="c._testing">测连</el-button>
-                                        <el-button size="small" type="primary" plain round @click="browseDavConn(c)">浏览</el-button>
-                                        <el-button size="small" text type="danger" @click="removeDavConn(c)"><el-icon><Delete /></el-icon></el-button>
-                                    </div>
-                                </div>
-                            </div>
-                            <el-empty v-else description="还没有外部连接" :image-size="50"></el-empty>
-                        </div>
-                    </div>
-                    <!-- 链接列表 -->
-                    <div class="card sb-card-module" :class="{open: fold.linkList}">
-                        <div class="card-h" @click="toggleFold('linkList')">
-                            <div class="ci"><el-icon><List /></el-icon></div>
-                            <div class="grow"><h3>链接列表</h3><div class="sub">共 {{ totalLinks }} 条记录</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.linkList">
-                            <div class="list-container">
-                                <div class="list-toolbar">
-                                    <el-select v-model="filterStatus" placeholder="筛选状态" clearable @change="loadLinks" class="filter-select">
-                                        <el-option label="全部" value=""></el-option>
-                                        <el-option label="待处理" value="pending"></el-option>
-                                        <el-option label="已转存" value="saved"></el-option>
-                                        <el-option label="已分享" value="shared"></el-option>
-                                        <el-option label="已完成" value="completed"></el-option>
-                                        <el-option label="跳过" value="skipped"></el-option>
-                                        <el-option label="已取消" value="canceled"></el-option>
-                                        <el-option label="失败" value="failed"></el-option>
-                                    </el-select>
-                                    <el-button @click="loadLinks" round><el-icon><Refresh /></el-icon></el-button>
-                                    <el-button type="danger" plain round :disabled="!(isMobile ? mobileChecked.length : linkSelection.length)" @click="batchDeleteLinks">
-                                        <el-icon><Delete /></el-icon>删{{ (isMobile ? mobileChecked.length : linkSelection.length) ? `(${isMobile ? mobileChecked.length : linkSelection.length})` : '' }}
-                                    </el-button>
-                                    <span class="toolbar-spacer"></span>
-                                    <el-button type="primary" plain round @click="openAiTab"><el-icon><MagicStick /></el-icon>AI改名</el-button>
-                                </div>
-                                <el-table v-if="!isMobile" :data="links" stripe class="links-table" v-loading="loading" @selection-change="s => linkSelection = s" size="small">
-                                    <el-table-column type="selection" width="40"></el-table-column>
-                                    <el-table-column prop="id" label="ID" width="52"></el-table-column>
-                                    <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="160"></el-table-column>
-                                    <el-table-column prop="status" label="状态" width="80">
-                                        <template #default="scope"><el-tag :type="getStatusType(scope.row.status)" effect="dark" round size="small">{{ getStatusText(scope.row.status) }}</el-tag></template>
-                                    </el-table-column>
-                                    <el-table-column label="操作" width="140" fixed="right">
-                                        <template #default="scope">
-                                            <el-button size="small" @click="viewLinkDetail(scope.row)" round>详情</el-button>
-                                            <el-button size="small" type="danger" @click="deleteLink(scope.row.id)" round>删</el-button>
-                                        </template>
-                                    </el-table-column>
-                                </el-table>
-                                <div v-else class="link-card-list" v-loading="loading">
-                                    <div v-if="links.length" class="mobile-select-bar">
-                                        <el-checkbox :model-value="allMobileChecked" :indeterminate="someMobileChecked" @change="toggleMobileSelectAll">全选（{{ links.length }}）</el-checkbox>
-                                    </div>
-                                    <div v-if="links.length === 0" class="empty-tip">暂无数据</div>
-                                    <div v-for="link in links" :key="link.id" class="link-card">
-                                        <div class="link-card-top">
-                                            <div class="link-card-id-wrap">
-                                                <el-checkbox :model-value="isLinkChecked(link)" @change="toggleMobileSelect(link)" style="margin-right:6px"></el-checkbox>
-                                                <span class="link-card-id">#{{ link.id }}</span>
-                                            </div>
-                                            <el-tag :type="getStatusType(link.status)" size="small" effect="dark" round>{{ getStatusText(link.status) }}</el-tag>
-                                        </div>
-                                        <div class="link-card-name">{{ link.file_name || link.original_link }}</div>
-                                        <div v-if="link.my_share_link" class="link-card-share">
-                                            <div class="link-card-actions">
-                                                <el-button v-if="link.strm_path" size="small" type="success" plain round @click="playLink(link)"><el-icon><VideoPlay /></el-icon>播放</el-button>
-                                                <el-button size="small" type="primary" plain round @click="copyShareLink(link)"><el-icon><CopyDocument /></el-icon>复制</el-button>
-                                            </div>
-                                        </div>
-                                        <div class="link-card-bottom">
-                                            <span class="link-card-time">{{ link.created_at }}</span>
-                                            <div class="link-card-ops">
-                                                <el-button size="small" text type="danger" @click="deleteLink(link.id)"><el-icon><Delete /></el-icon></el-button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                                <el-pagination v-model:current-page="currentPage" v-model:page-size="pageSize" :total="totalLinks" :page-sizes="[20,50,100]" :layout="isMobile ? 'prev, pager, next' : 'total, prev, pager, next'" @size-change="loadLinks" @current-change="loadLinks" class="pagination" small></el-pagination>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- STRM 文件 -->
-                    <div class="card sb-card-module" :class="{open: fold.strmList}">
-                        <div class="card-h" @click="toggleFold('strmList')">
-                            <div class="ci"><el-icon><Folder /></el-icon></div>
-                            <div class="grow"><h3>STRM 文件</h3><div class="sub">共 {{ strmFiles.length }} 个</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.strmList">
-                            <div v-if="strmFiles.length === 0" class="empty-tip">暂无STRM文件</div>
-                            <div v-for="f in strmFiles" :key="f.name" class="strm-card">
-                                <div class="strm-card-main">
-                                    <el-icon class="strm-card-icon"><VideoCamera /></el-icon>
-                                    <div class="strm-card-info">
-                                        <div class="strm-card-name">{{ f.name }}</div>
-                                        <div class="strm-card-meta">{{ formatFileSize(f.size) }}</div>
-                                    </div>
-                                </div>
-                                <div class="strm-card-actions">
-                                    <el-button size="small" type="success" plain round @click="playLinkByName(f.name)"><el-icon><VideoPlay /></el-icon>播放</el-button>
-                                    <el-button size="small" round @click="downloadStrm(f.path)"><el-icon><Download /></el-icon>下载</el-button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- 整理分享（模块 B） -->
-                    <div class="card sb-card-module" :class="{open: fold.libOrg}">
-                        <div class="card-h" @click="toggleFold('libOrg')">
-                            <div class="ci"><el-icon><FolderOpened /></el-icon></div>
-                            <div class="grow"><h3>整理分享</h3><div class="sub">扫描目录 → 刮削整理 → 生成永久分享 → 删源</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.libOrg">
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">源目录（要整理的存量视频）</label>
-                                <div class="inline-actions" style="flex-wrap:wrap">
-                                    <el-input v-model="libSources" type="textarea" :rows="3" placeholder="每行一个 cid 或绝对路径" style="width:100%"></el-input>
-                                    <el-button round @click="openDirPicker('libSource', '', '选择源目录（追加到列表）')"><el-icon><FolderOpened /></el-icon>浏览添加源目录</el-button>
-                                </div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">视频根目录（整理后的作品放这里）</label>
-                                <div class="cfg-pick">
-                                    <span class="cfg-val">{{ libLibraryCid ? (cidLabel(libLibraryCid) || libLibraryCid) : '未选择' }}</span>
-                                    <el-button round @click="openDirPicker('libLibraryCid', libLibraryCid, '选择视频根目录')"><el-icon><FolderOpened /></el-icon>浏览</el-button>
-                                </div>
-                                <div class="cfg-hint">在 115 上建「剧名 / Season N」文件夹并把文件移进去，再生成分享。与上面的「转存目录 A / 整理目标目录 B」是两套独立配置。</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">作品目录名模板</label>
-                                <el-input v-model="libDirTemplate" placeholder="{title} ({year}) {tmdb-id}"></el-input>
-                                <div class="cfg-hint">魔法变量：{title} 标题 · {year} 年份 · {tmdb-id} TMDB 标记 · {quality} 画质 · {sxx}/{exx} 季/集号。默认渲染成「美人图 (2008) {tmdb-60192}」。</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">剧集文件名模板</label>
-                                <el-input v-model="libEpisodeTemplate" placeholder="{title} S{sxx}E{exx}【{quality}】"></el-input>
-                                <div class="cfg-hint">默认 {title} S{sxx}E{exx}【{quality}】，渲染成「无声的回响 S01E11【4K DV】.mkv」。</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">电影文件名模板</label>
-                                <el-input v-model="libMovieTemplate" placeholder="{title} ({year})【{quality}】"></el-input>
-                                <div class="cfg-hint">默认 {title} ({year})【{quality}】，渲染成「美人图 (2008)【1080p BluRay】.mkv」。</div>
-                            </div>
-                            <div class="cfg-row">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">预演模式</label>
-                                    <el-switch v-model="libDryRun"></el-switch>
-                                </div>
-                                <div class="cfg-hint">默认关闭＝正式执行（真整理、真分享）。打开＝只生成计划不动网盘。</div>
-                            </div>
-                            <div class="cfg-row">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">分享成功后删除作品文件夹</label>
-                                    <el-switch v-model="libDeleteAfter"></el-switch>
-                                </div>
-                                <div class="cfg-hint">关闭＝保留源文件（推荐）。打开＝生成分享后删掉作品文件夹，源文件一并删除。</div>
-                            </div>
-                            <div class="cfg-save-bar">
-                                <span class="cfg-hint" v-if="libCfgDirty">正在自动保存…</span>
-                                <el-button type="primary" round @click="saveLibraryCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
-                                <el-button round @click="runLibrary" :loading="loading"><el-icon><VideoPlay /></el-icon>{{ libDryRun ? '生成计划（预演）' : '开始整理' }}</el-button>
-                            </div>
-                            <div v-if="libResult" class="lib-result" v-loading="loading">
-                                <el-alert v-if="libResult.error" :title="libResult.error" type="error" :closable="false" style="margin-bottom:10px"></el-alert>
-                                <div v-if="libResult.skipped && libResult.skipped.length" style="margin:8px 0;color:var(--text-secondary)">跳过 {{ libResult.skipped.length }}：{{ libResult.skipped.slice(0,3).join('；') }}{{ libResult.skipped.length>3?' …':'' }}</div>
-                                <div v-if="libResult.details && libResult.details.length">
-                                    <div v-for="(d,i) in libResult.details" :key="i" class="lib-row">
-                                        <span class="lib-work">{{ d.work }}</span>
-                                        <a v-if="d.share_link" :href="d.share_link" target="_blank" class="lib-link">分享</a>
-                                        <span v-else-if="d.error" class="lib-err">失败</span>
-                                        <span v-else class="lib-ok">已分享</span>
-                                    </div>
-                                </div>
-                                <div v-if="libResult.plan && libResult.plan.length" class="lib-plan">
-                                    <div style="font-weight:600;margin:6px 0">预演（{{ libResult.plan.length }} 作品）：</div>
-                                    <div v-for="(p,i) in libResult.plan" :key="i" class="lib-row">
-                                        <span class="lib-work">{{ p.work }}</span>
-                                        <span class="lib-files">{{ p.files.length }} 文件</span>
-                                    </div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- 违规清理（模块 C） -->
-                    <div class="card sb-card-module" :class="{open: fold.cleanup}">
-                        <div class="card-h" @click="toggleFold('cleanup')">
-                            <div class="ci"><el-icon><Delete /></el-icon></div>
-                            <div class="grow"><h3>违规清理</h3><div class="sub">扫描并取消违规分享</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.cleanup">
-                            <div class="inline-actions" style="margin:10px 0;flex-wrap:wrap">
-                                <el-checkbox v-model="cleanupDryRun">预演</el-checkbox>
-                                <el-checkbox v-model="cleanupExpiredToo">含过期</el-checkbox>
-                                <span class="toolbar-spacer"></span>
-                                <el-button type="primary" round @click="runCleanup" :loading="loading"><el-icon><Delete /></el-icon>{{ cleanupDryRun ? '预演' : '清理' }}</el-button>
-                                <el-button round @click="loadMyShares" :loading="loading"><el-icon><Refresh /></el-icon></el-button>
-                            </div>
-                            <div class="sb-note">
-                                <el-switch v-model="vioMonitorEnabled" @change="saveVioMonitor" size="small" active-text="自动监控" inactive-text="自动监控关"></el-switch>
-                                <el-select v-model="vioMonitorInterval" @change="saveVioMonitor" size="small" style="width:110px;margin-left:8px">
-                                    <el-option :value="60" label="每 1 分钟"></el-option>
-                                    <el-option :value="300" label="每 5 分钟"></el-option>
-                                    <el-option :value="1800" label="每 30 分钟"></el-option>
-                                    <el-option :value="3600" label="每 1 小时"></el-option>
-                                </el-select>
-                                <el-button size="small" round @click="scanViolationsNow" :loading="loading" style="margin-left:8px">立即扫描</el-button>
-                            </div>
-                            <div class="sb-note" style="margin-top:6px">
-                                <el-switch v-model="autoCancelShares" @change="saveAutoCancel" size="small" active-text="允许自动取消分享" inactive-text="禁止自动取消分享"></el-switch>
-                                <span v-if="vioMonitorStatus && vioMonitorStatus.auto_cancel_reason" class="cfg-hint" style="margin-left:8px">{{ vioMonitorStatus.auto_cancel_reason }}</span>
-                            </div>
-                            <div v-if="vioMonitorStatus" class="sb-note" style="margin-top:6px">
-                                <span v-if="vioMonitorStatus.last_scan">上次扫描 {{ vioMonitorStatus.last_scan }} · 共 {{ vioMonitorStatus.last_total }} 条分享</span>
-                                <span v-else>尚未扫描</span>
-                                <span v-if="vioMonitorStatus.last_violations"> · 发现违规 {{ vioMonitorStatus.last_violations }} 条</span>
-                                <span v-if="vioMonitorStatus.canceled_total"> · 已自动取消 {{ vioMonitorStatus.canceled_total }} 条</span>
-                            </div>
-                            <div v-if="cleanupResult" v-loading="loading" style="margin:10px 0">
-                                <div v-if="cleanupResult.to_cancel && cleanupResult.to_cancel.length">
-                                    <div style="font-weight:600;margin:8px 0">待清理 {{ cleanupResult.to_cancel.length }} 条</div>
-                                    <div v-for="(s,i) in cleanupResult.to_cancel" :key="i" class="lib-row">
-                                        <span class="lib-work">{{ s.share_title }}</span>
-                                    </div>
-                                </div>
-                                <div v-else-if="cleanupResult.to_cancel" style="color:var(--text-secondary)">没有需要清理的分享。</div>
-                            </div>
-                            <el-divider content-position="left">我的分享</el-divider>
-                            <el-table :data="myShares" stripe size="small" v-loading="loading" max-height="360">
-                                <el-table-column label="状态" width="80">
-                                    <template #default="s"><el-tag :type="shareTagType(s.row)" size="small">{{ shareTagText(s.row) }}</el-tag></template>
-                                </el-table-column>
-                                <el-table-column prop="share_title" label="标题" show-overflow-tooltip min-width="160"></el-table-column>
-                                <el-table-column label="码" width="110">
-                                    <template #default="s"><a :href="s.row.share_url" target="_blank">{{ s.row.share_code }}</a></template>
-                                </el-table-column>
-                            </el-table>
-                        </div>
-                    </div>
-
-                    <!-- AI 改名 -->
-                    <div class="card sb-card-module" :class="{open: fold.aiRun}">
-                        <div class="card-h" @click="toggleFold('aiRun')">
-                            <div class="ci"><el-icon><EditPen /></el-icon></div>
-                            <div class="grow"><h3>AI 改名</h3><div class="sub">识别 标题/年份/季集 并重命名归档</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.aiRun">
-                            <div class="list-toolbar" style="margin-bottom:12px;flex-wrap:wrap">
-                                <el-select v-model="aiStatusFilter" placeholder="按状态" clearable @change="loadAiCandidates" style="width:130px">
-                                    <el-option label="已完成" value="completed"></el-option>
-                                    <el-option label="已分享" value="shared"></el-option>
-                                    <el-option label="全部" value=""></el-option>
-                                </el-select>
-                                <el-button round @click="loadAiCandidates" :loading="loading"><el-icon><Refresh /></el-icon>加载</el-button>
-                                <span class="toolbar-spacer"></span>
-                                <el-button type="primary" round @click="runAiRename" :loading="loading" :disabled="!aiSelection.length"><el-icon><MagicStick /></el-icon>改名{{ aiSelection.length ? `(${aiSelection.length})` : '' }}</el-button>
-                            </div>
-                            <el-table :data="aiCandidates" stripe max-height="360" class="links-table" @selection-change="s => aiSelection = s" v-loading="loading" size="small">
-                                <el-table-column type="selection" width="40"></el-table-column>
-                                <el-table-column prop="file_name" label="文件名" show-overflow-tooltip min-width="180"></el-table-column>
-                                <el-table-column prop="status" label="状态" width="80">
-                                    <template #default="s"><el-tag :type="getStatusType(s.row.status)" size="small" effect="dark" round>{{ getStatusText(s.row.status) }}</el-tag></template>
-                                </el-table-column>
-                            </el-table>
-                            <el-alert v-if="aiResults.length" type="success" :closable="false" class="info-alert" title="结果">
-                                <div v-for="r in aiResults" :key="r.link_id" class="ai-result-line">
-                                    <span class="old">{{ r.old || r.message }}</span> → <b>{{ r.new }}</b>
-                                    <el-tag size="small" round>{{ catLabel(r.category) }}</el-tag>
-                                </div>
-                            </el-alert>
-                        </div>
-                    </div>
-
-                    <!-- 盘搜监控 -->
-                    <div class="card sb-card-module" :class="{open: fold.pansouCfg}">
-                        <div class="card-h" @click="toggleFold('pansouCfg')">
-                            <div class="ci"><el-icon><Aim /></el-icon></div>
-                            <div class="grow"><h3>盘搜监控</h3><div class="sub">自动抓盘搜 115 分享并入库</div></div>
-                            <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
-                        </div>
-                        <div class="card-b" v-show="fold.pansouCfg">
-                            <div class="cfg-row">
-                                <div class="cfg-sw">
-                                    <label class="cfg-lbl">启用自动监控</label>
-                                    <el-switch v-model="pansouCfg.enabled"></el-switch>
-                                </div>
-                                <div class="cfg-hint">{{ pansouCfg.enabled ? '开：按间隔自动扫描盘搜并入库' : '关：仅可手动点「立即扫描」' }}</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">盘搜地址</label>
-                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                    <el-input v-model="pansouCfg.api_base" placeholder="http://localhost:8888" style="flex:1;min-width:180px"></el-input>
-                                    <el-button round @click="testPansouConn" :loading="pansouBusy">测试连接</el-button>
-                                </div>
-                                <div class="cfg-hint">可填自建盘搜地址，如 http://192.168.1.100:8888（自建项目 github.com/fish2018/pansou）</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">盘搜账号密码（可选）</label>
-                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                    <el-input v-model="pansouCfg.auth_user" placeholder="用户名" style="flex:1;min-width:120px"></el-input>
-                                    <el-input v-model="pansouCfg.auth_pass" type="password" placeholder="密码" show-password style="flex:1;min-width:120px"></el-input>
-                                </div>
-                                <div class="cfg-hint">自建实例开了 AUTH_ENABLED 才需要填；留空=免密访问</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">监控关键词（一行一个）</label>
-                                <el-input v-model="pansouKeywordsText" type="textarea" :rows="3" placeholder="例如：&#10;鬼吹灯&#10;庆余年"></el-input>
-                                <div class="cfg-hint">盘搜按这些关键词搜 115 分享；每轮最多处理 10 条分享</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">监控间隔（秒）</label>
-                                <el-select v-model="pansouCfg.interval" style="width:140px">
-                                    <el-option :value="60" label="每 1 分钟"></el-option>
-                                    <el-option :value="300" label="每 5 分钟"></el-option>
-                                    <el-option :value="600" label="每 10 分钟"></el-option>
-                                    <el-option :value="1800" label="每 30 分钟"></el-option>
-                                    <el-option :value="3600" label="每 1 小时"></el-option>
-                                </el-select>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">每关键词取多少条</label>
-                                <el-input-number v-model="pansouCfg.limit" :min="1" :max="50" controls-position="right" style="width:140px"></el-input-number>
-                                <div class="cfg-hint">按收录时间倒序取最新 N 条（默认 10）</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">作品年份范围</label>
-                                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                                    <el-input-number v-model="pansouCfg.min_year" :min="0" :max="2100" :controls="false" placeholder="下限" style="width:90px"></el-input-number>
-                                    <span style="color:var(--text-secondary)">—</span>
-                                    <el-input-number v-model="pansouCfg.max_year" :min="0" :max="2100" :controls="false" placeholder="上限" style="width:90px"></el-input-number>
-                                </div>
-                                <div class="cfg-hint">0 表示不限；年份从标题里提取，提取不到默认保留</div>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">名称黑名单（逗号分隔）</label>
-                                <el-input v-model="pansouBlacklistText" placeholder="例如：国语,720P"></el-input>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">名称白名单（逗号分隔）</label>
-                                <el-input v-model="pansouWhitelistText" placeholder="留空=不限制；填了则必须命中其一"></el-input>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">文件格式限制</label>
-                                <el-input v-model="pansouFormatsText" placeholder="留空=所有视频格式；例如 .mkv,.mp4"></el-input>
-                            </div>
-                            <div class="cfg-row">
-                                <label class="cfg-lbl">多版本策略</label>
-                                <el-select v-model="pansouCfg.version_strategy" style="width:180px">
-                                    <el-option value="highest_quality" label="画质最高"></el-option>
-                                    <el-option value="lowest_size" label="体积最小"></el-option>
-                                    <el-option value="keep_both" label="两版都保留"></el-option>
-                                </el-select>
-                                <div class="cfg-hint">{{ pansouStrategyHint }}</div>
-                            </div>
-                            <div class="cfg-save-bar">
-                                <span class="cfg-hint" v-if="pansouStatus && pansouStatus.last_scan">上次扫描 {{ pansouStatus.last_scan }} · 候选 {{ pansouStatus.last_total }} · 入库 {{ pansouStatus.last_added }}</span>
-                                <span class="cfg-hint" v-else>尚未扫描</span>
-                                <el-button type="primary" round @click="savePansouCfg" :loading="loading"><el-icon><Check /></el-icon>保存配置</el-button>
-                            </div>
-                            <div class="cfg-row" style="margin-top:10px">
-                                <div class="inline-actions" style="flex-wrap:wrap">
-                                    <el-checkbox v-model="pansouDryRun">预演（不转存）</el-checkbox>
-                                    <el-button round @click="scanPansouNow" :loading="pansouBusy"><el-icon><Aim /></el-icon>{{ pansouDryRun ? '预演扫描' : '立即扫描' }}</el-button>
-                                    <el-button round @click="loadPansouResults" :loading="pansouBusy">查看结果</el-button>
-                                </div>
-                                <div class="cfg-hint" v-if="pansouStatus && pansouStatus.error" style="color:var(--danger)">{{ pansouStatus.error }}</div>
-                            </div>
-                            <div v-if="pansouResults.length" style="margin-top:8px;max-height:300px;overflow:auto">
-                                <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
-                                    <div class="ps-row-top">
-                                        <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
-                                        <span class="ps-title">{{ r.note || r.share_code }}</span>
-                                    </div>
-                                    <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
-                </aside>
-            </div>
-        </el-drawer>
 
         <!-- 任务进度对话框 -->
         <el-dialog v-model="taskDialogVisible" title="任务进度" class="task-dialog" :width="isMobile ? '90%' : '500px'">
@@ -1487,6 +1434,19 @@
                         <p class="sub" v-if="selectedMedia.original_name && selectedMedia.original_name !== selectedMedia.name">原名：{{ selectedMedia.original_name }}</p>
                         <p class="media-overview" v-if="selectedMedia.overview">{{ selectedMedia.overview }}</p>
                         <p class="sub" v-if="selectedMedia.source_name">原文件：{{ selectedMedia.source_name }}</p>
+                        <!-- 单条播放来源：留空=跟随全局侧栏设置 -->
+                        <div class="media-play-source">
+                            <span class="mps-label">播放来源</span>
+                            <el-select :model-value="selectedMedia.play_source || ''" size="small"
+                                style="width:190px" @change="v => setMediaPlaySource(selectedMedia, v)">
+                                <el-option value="" label="跟随全局设置" />
+                                <el-option value="mine" label="自己的转存分享" />
+                                <el-option value="original" label="搜索到的原链接" />
+                            </el-select>
+                            <span class="mps-hint" v-if="!selectedMedia.play_source">
+                                当前生效：{{ playSourceLabel }}
+                            </span>
+                        </div>
                         <div class="inline-actions" style="margin-top:14px">
                             <el-button type="success" round @click="playMedia(selectedMedia)" :disabled="!selectedMedia.source_link_id" v-if="!selectedMedia.__episodes || selectedMedia.__episodes.length<=1">
                                 <el-icon><VideoPlay /></el-icon>播放
@@ -1500,10 +1460,16 @@
                 <!-- 剧集分集 / 电影多源 列表 -->
                 <div v-if="selectedMedia.__episodes && selectedMedia.__episodes.length > 1" class="episode-list">
                     <div class="ep-list-title">{{ selectedMedia.__isTv ? '分集（' + selectedMedia.__episodes.length + '）' : '播放源（' + selectedMedia.__episodes.length + '）' }}</div>
-                    <div class="ep-grid">
-                        <div v-for="(ep, idx) in selectedMedia.__episodes" :key="ep.id" class="ep-item" :class="{noplay: !ep.source_link_id}"
-                            @click="playMedia(ep)" :title="ep.source_link_id ? (selectedMedia.__isTv ? '播放第 ' + (ep.episode||'?') + ' 集' : '播放该源') : '无播放源'">
-                            <span class="ep-no">{{ selectedMedia.__isTv ? 'E' + String(ep.episode||0).padStart(2,'0') : ('源' + (idx+1)) }}</span>
+                    <div class="ep-grid" ref="epGridEl">
+                        <div v-for="(ep, idx) in selectedMedia.__episodes" :key="ep.id" class="ep-item"
+                            :class="{noplay: !ep.source_link_id, 'recent-ep': selectedMedia.__recentMediaId === ep.id}"
+                            @click="playMedia(ep)" :title="epTitle(ep)">
+                            <span class="ep-no">
+                                <span v-if="selectedMedia.__isTv && ep.__seasonLabel" class="ep-season">{{ ep.__seasonLabel }}</span>
+                                <span>{{ selectedMedia.__isTv ? (ep.__epLabel || 'E?') : ('源' + (idx+1)) }}</span>
+                                <span v-if="selectedMedia.__isTv && ep.__dupLabel" class="ep-dup">{{ ep.__dupLabel }}</span>
+                            </span>
+                            <span v-if="isDvMedia(ep)" class="ep-dv" title="杜比视界：浏览器播放会偏色，播放时将自动切换非 DV 版本">DV</span>
                             <span class="ep-play"><el-icon><VideoPlay /></el-icon></span>
                         </div>
                     </div>
@@ -1561,10 +1527,12 @@
         <!-- 内嵌视频播放器：video 元素用媒体管线加载，不受 115 CDN 的
              Content-Disposition: attachment 影响（顶层导航才会被强制下载） -->
         <el-dialog v-model="playerVisible" :title="playerTitle" width="min(96vw, 1100px)"
-            top="3vh" :close-on-click-modal="false" destroy-on-close @closed="playerUrl = ''">
-            <video v-if="playerUrl" :src="playerUrl" controls autoplay playsinline
+            top="3vh" :close-on-click-modal="false" destroy-on-close @closed="onPlayerClosed">
+            <video v-if="playerUrl" ref="videoEl" :src="playerUrl" controls autoplay playsinline
+                @loadedmetadata="onVideoLoaded" @timeupdate="onVideoTimeUpdate"
+                @pause="flushProgress" @ended="onVideoEnded"
                 style="width:100%;max-height:80vh;background:#000;border-radius:6px"></video>
-            <p class="sub" style="margin:10px 0 0">浏览器不支持该编码（如 HEVC/H.265）会黑屏——点右上角「外部播放」用 VLC / Infuse 打开。</p>
+            <p class="sub" style="margin:10px 0 0">浏览器不支持该编码（如 HEVC/H.265）会黑屏；杜比视界（DV）片源会偏紫绿——点「外部播放器打开」用 VLC / Infuse 播放即可正常显示。</p>
             <template #footer>
                 <a v-if="playerUrl" :href="playerUrl" target="_blank" rel="noopener"
                     style="text-decoration:none">
@@ -1574,8 +1542,6 @@
             </template>
         </el-dialog>
     </div>
-
-    <footer class="app-footer">115 Share Hub · 转存 · 分享 · STRM · 媒体库 · WebDAV · AI 改名</footer>
 
     <script src="/static/vendor/vue.global.prod.js"></script>
     <script src="/static/vendor/element-plus.full.min.js"></script>

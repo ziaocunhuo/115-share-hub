@@ -14,7 +14,7 @@
      "password": "1111", "note": "标题描述", "datetime": "2025-09-05T02:00:46Z",
      "source": "tg:Lsp115", "images": [...]}
 
-⚠️ 实测结论（务必遵守，2026-12 于 localhost 验证）：
+⚠️ 实测结论（务必遵守，2026-12 于自建实例验证）：
 - **必须用 GET**：POST 走的是插件源（src=plugin），实测 115 类型返回 0 条；
   GET（src=all）走 TG 频道源，115 资源全部来自频道（source=tg:Lsp115 / tg:vip115hot 等）。
 - **服务端 filter 可用**：`{"include":[...],"exclude":[...]}` 按**标题文本**匹配
@@ -58,10 +58,15 @@ MIN_INTERVAL = 60
 
 # 每个关键词最多取多少条（按收录时间倒序）
 DEFAULT_LIMIT = 10
-MAX_LIMIT = 50
+# 单次搜索的硬上限。全量扫描（kw=""）实测 feed 有 80+ 条，50 会截掉尾巴，
+# 导致老候选永远看不到；这里放宽到 200，仍然只是本模块自己的防御性上限。
+MAX_LIMIT = 200
 
 # 单次扫描最多处理多少个分享（防风控）
-MAX_SHARES_PER_SCAN = 10
+# 10 太低：实测全量 feed 常年有 80+ 条，积压 50+ 条时一轮只清 10 条，
+# 新资源一涌入就永远追不上。不转存模式只生成 STRM 不打 receive 接口，
+# 30 条的 115 请求量（每条约 2~3 个 snap/files 请求）仍在安全区间。
+MAX_SHARES_PER_SCAN = 30
 
 # 版本策略
 STRATEGY_HIGHEST = "highest_quality"   # 画质最高（默认）
@@ -300,13 +305,16 @@ def build_search_params(keyword: str, cfg: Optional[Dict[str, Any]] = None,
 
 def search(keyword: str, api_base: str = DEFAULT_API_BASE,
            limit: int = DEFAULT_LIMIT, cfg: Optional[Dict[str, Any]] = None,
-           refresh: bool = False) -> List[Dict[str, Any]]:
+           refresh: bool = False, allow_empty: bool = False) -> List[Dict[str, Any]]:
     """按关键词搜索 115 分享，返回归一化后的候选列表。
+
+    :param allow_empty: True 时允许空关键词（实测服务端 kg="" 返回全量最新收录，
+                        「未配置关键词」的自动监控靠它跑全量）；默认 False 防误用。
 
     失败不抛异常，返回空列表并把错误写进 last_error（调用方按需展示）。
     """
     kw = (keyword or "").strip()
-    if not kw:
+    if not kw and not allow_empty:
         return []
     cfg = cfg or {}
     base = normalize_api_base(api_base)
@@ -459,6 +467,15 @@ def filter_results(items: List[Dict[str, Any]], cfg: Dict[str, Any]) -> List[Dic
 
 # ---------- 版本择优 ----------
 
+# 杜比视界：Chrome/Edge 不支持 DV Profile 5 色彩空间，浏览器播放会偏色，
+# 所以只要同集有非 DV 版本就一并保留（最多 2 版），保证网页端能播。
+_DV_RE = re.compile(r"\bDV\b|DoVi|Dolby\s*Vision", re.I)
+
+
+def _is_dv_quality(q: Any) -> bool:
+    return bool(_DV_RE.search(str(q or "")))
+
+
 def pick_versions(episode_map: Dict[Tuple[Any, Any], List[Dict[str, Any]]],
                   strategy: str = STRATEGY_HIGHEST) -> Dict[Tuple[Any, Any], List[Dict[str, Any]]]:
     """按策略为每一集挑版本。
@@ -481,6 +498,12 @@ def pick_versions(episode_map: Dict[Tuple[Any, Any], List[Dict[str, Any]]],
             chosen = ranked[:2]
         else:  # STRATEGY_HIGHEST
             chosen = ranked[:1]
+            # 最优是 DV 时，额外带一个非 DV 版本（浏览器兼容）
+            if chosen and _is_dv_quality(chosen[0].get("quality")):
+                alt = next((c for c in ranked[1:]
+                            if not _is_dv_quality(c.get("quality"))), None)
+                if alt is not None:
+                    chosen.append(alt)
         out[key] = chosen
     return out
 

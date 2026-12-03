@@ -358,7 +358,8 @@ async def run_violation_scan(client: Optional[P115Client] = None,
     should_cancel = cfg["enabled"] if cancel is None else bool(cancel)
 
     try:
-        scan = scan_shares(client)
+        # 全量分享列表是同步翻页 httpx（每页 100 条），必须离开事件循环
+        scan = await asyncio.to_thread(scan_shares, client)
     except Exception as e:
         logger.exception("违规监控扫描失败")
         _monitor_state["error"] = str(e)
@@ -379,11 +380,12 @@ async def run_violation_scan(client: Optional[P115Client] = None,
             code = s.get("share_code")
             title = s.get("share_title")
             try:
-                r = client.cancel_share(code)
+                r = await asyncio.to_thread(client.cancel_share, code)
                 if r.get("state"):
                     canceled.append({"share_code": code, "share_title": title})
                     logger.info(f"[违规监控] 已自动取消分享 {code} ({title})")
-                    _remember_violation(client, code, title)
+                    # 回写违规记忆：snap 取 sha/指纹再入库，同样是同步 115 调用
+                    await asyncio.to_thread(_remember_violation, client, code, title)
                 else:
                     failed.append({"share_code": code, "error": r.get("error") or str(r)})
             except Exception as e:

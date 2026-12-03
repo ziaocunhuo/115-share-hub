@@ -176,7 +176,7 @@ class P115Client:
         return None, None
     
     def get_share_info(self, share_code: str, receive_code: Optional[str] = None,
-                       cid: str = "0") -> Dict[str, Any]:
+                       cid: str = "0", offset: int = 0) -> Dict[str, Any]:
         """获取分享链接信息。
 
         2026-09-25 实测：webapi.115.com/share/snap 被 WAF 风控拦截（405 + HTML 验证页，
@@ -185,12 +185,15 @@ class P115Client:
         但字段名不同（fn/fs/sha1），此处归一化为旧结构（n/s/sha）供上层统一使用。
 
         :param cid: 分享内目录 id，用于递归探查目录分享的子内容（顶层默认 "0"）。
+        :param offset: 分页偏移。2026-12-02 实测：单个目录超过 115 条时
+                       count 是总数而 list 只回 115 条 —— 191 集的整包分享
+                       只探到前 115 集就是这个原因，必须翻页。
         """
         params = {
             "share_code": share_code,
             "receive_code": receive_code or "",
             "cid": cid or "0",
-            "offset": "0",
+            "offset": str(int(offset or 0)),
             "limit": "115",
         }
         # ① app 端点（当前可用）
