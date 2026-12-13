@@ -732,7 +732,8 @@ class TaskService:
                        version: int = 1, quality: str = "",
                        file_size: Optional[int] = None,
                        strm_base_name: Optional[str] = None,
-                       force_redirect: bool = False):
+                       force_redirect: bool = False,
+                       provider: str = "115"):
         """生成STRM文件。
 
         模式由 settings.strm_mode 控制：
@@ -756,7 +757,14 @@ class TaskService:
             # STRM，第 1 版在媒体库里的 strm_path 指向的文件就变成了第 2 版内容。
             ver = int(version or 1)
             strm_file_name = f"{stem}.strm" if ver <= 1 else f"{stem} v{ver}.strm"
-            strm_path = STRM_DIR / strm_file_name
+            # 层级目录：<分类>/<作品 (年份) {tmdb-id}>[/Season N]/xxx.strm（对齐 tgto123）。
+            # 无刮削信息时退化为平铺 STRM_DIR 根（在 WebDAV 里归到「未分类」）。
+            if media_info and media_info.get("title"):
+                strm_path = library_service.build_strm_path(media_info, strm_file_name)
+            else:
+                strm_path = STRM_DIR / library_service._shorten_segment(
+                    library_service._safe_win_segment(strm_file_name), 200)
+            strm_path.parent.mkdir(parents=True, exist_ok=True)
             mode = "redirect" if force_redirect else (
                 (SettingsModel.get("strm_mode") or "").strip() or "redirect")
 
@@ -777,10 +785,13 @@ class TaskService:
             ShareLinkModel.update(link_id, strm_path=str(strm_path))
             # STRM 就绪后自动入媒体库（有刮削信息用刮削名，否则正则快扫）
             self._add_to_library(link_id, file_name, str(strm_path), media_info,
-                                 version=version, quality=quality, file_size=file_size)
-            # 同步上传到 115 自定义目录（失败不阻塞，仅记日志）
-            self._upload_strm_to_115(str(strm_path), file_name, media_info,
-                                     remote_name=strm_file_name)
+                                 version=version, quality=quality, file_size=file_size,
+                                 provider=provider or "115")
+            # 非 115 网盘不上传 STRM 到 115（那是 115 媒体库专属）
+            if (provider or "115") == "115":
+                # 同步上传到 115 自定义目录（失败不阻塞，仅记日志）
+                self._upload_strm_to_115(str(strm_path), file_name, media_info,
+                                         remote_name=strm_file_name)
         except Exception:
             logger.exception("生成STRM失败: link_id=%s", link_id)
 
@@ -993,11 +1004,26 @@ class TaskService:
 
     @staticmethod
     def _row_media_info(row: Dict[str, Any], quality: str = "") -> Optional[Dict[str, Any]]:
-        """从 media_items 行还原渲染模板需要的 info。"""
+        """从 media_items 行还原渲染模板需要的 info。
+
+        编码/音轨模板变量以「本地现名」为权威来源提取（strm_name / strm_path 的
+        文件名），且本地名存在时不做任何回退：源文件名里多出的 H.265/DDP 5.1
+        若被补进来，巡检会算出与磁盘不同的名字，反复改名+重传。
+        仅当本地名完全缺失时才回退 source_name。
+        """
         name = (row.get("name") or "").strip()
         if not name:
             return None
         category = row.get("category") or "movie"
+        local_name = (row.get("strm_name") or "").strip()
+        if not local_name:
+            sp = (row.get("strm_path") or "").strip()
+            if sp:
+                local_name = Path(sp).name
+        if local_name:
+            codec, audio = library_service.extract_codec_audio(local_name)
+        else:
+            codec, audio = library_service.extract_codec_audio(row.get("source_name") or "")
         return {
             "title": name,
             "year": row.get("year"),
@@ -1006,6 +1032,8 @@ class TaskService:
             "episode": row.get("episode"),
             "tmdb_id": row.get("tmdb_id"),
             "quality": quality or "",
+            "codec": codec,
+            "audio": audio,
         }
 
     def _local_strm_for_row(self, row: Dict[str, Any]) -> Optional[Path]:
@@ -1249,14 +1277,20 @@ class TaskService:
 
         文件本体不在自己网盘里，没法 rename 成标准名，但 STRM 是本地文件，
         用标准名能让 Emby/Jellyfin 正确识别季集。
+        编码/音轨模板变量从源文件名提取（info 里没带时）。
         """
         try:
             ext = original_name.rsplit(".", 1)[-1].lower() if "." in original_name else "mp4"
+            info2 = dict(info)
+            if not info2.get("codec") or not info2.get("audio"):
+                codec, audio = library_service.extract_codec_audio(original_name)
+                info2["codec"] = info2.get("codec") or codec
+                info2["audio"] = info2.get("audio") or audio
             if category_rules.use_episode_naming(
-                    info.get("category"), info.get("season"), info.get("episode")):
-                name = library_service._episode_file_name(info, ext)
+                    info2.get("category"), info2.get("season"), info2.get("episode")):
+                name = library_service._episode_file_name(info2, ext)
             else:
-                name = library_service._movie_file_name(info, ext)
+                name = library_service._movie_file_name(info2, ext)
             return Path(name).stem or Path(original_name).stem
         except Exception:
             return Path(original_name).stem
@@ -1265,7 +1299,8 @@ class TaskService:
     def _add_to_library(link_id: int, file_name: str, strm_path: str,
                         media_info: Optional[Dict[str, Any]] = None,
                         version: int = 1, quality: str = "",
-                        file_size: Optional[int] = None):
+                        file_size: Optional[int] = None,
+                        provider: str = "115"):
         """入库媒体库。有刮削信息（含 TMDB 中文名）则用之，否则正则快扫。
 
         version 用于区分同一部作品同集的多个版本（4K / 1080p 各存一条）；
@@ -1300,6 +1335,7 @@ class TaskService:
                 tmdb_id=info.get("tmdb_id") or None,
                 version=version,
                 quality=quality or (info.get("quality") or ""),
+                provider=provider or "115",
             )
         except Exception:
             logger.exception("媒体库入库失败: link_id=%s", link_id)
@@ -1434,6 +1470,7 @@ class TaskService:
         asyncio.create_task(self.monitor_pansou())
         asyncio.create_task(self.monitor_drama())
         asyncio.create_task(self.monitor_strm_probe())
+        asyncio.create_task(self.monitor_magnet_fill())
         asyncio.create_task(self.monitor_cleanup())
 
     def ensure_monitoring(self):
@@ -2328,6 +2365,29 @@ class TaskService:
             except Exception:
                 wait = strm_probe_service.DEFAULT_INTERVAL
             for _ in range(max(1, wait // 5)):
+                if not self.running:
+                    return
+                await asyncio.sleep(5)
+
+    async def monitor_magnet_fill(self):
+        """磁力补集：推进「盘搜磁力 → 云下载 → 分享 → 删源 → STRM」任务。
+
+        总开关/写开关默认关，全部逻辑在 magnet_fill_service；这里只做节拍与
+        异常隔离。每轮最多推进 1~2 个任务（MAX_OPS_PER_ROUND），内部持锁防并发。
+        """
+        import magnet_fill_service
+        await asyncio.sleep(45)  # 避开启动期其它 115 请求
+        while self.running:
+            try:
+                if self.client:
+                    cfg = magnet_fill_service.load_config()
+                    if cfg.get("enabled"):
+                        r = await asyncio.to_thread(magnet_fill_service.poll_once, cfg)
+                        if r.get("ops"):
+                            logger.info("磁力补集推进: %s", r)
+            except Exception:
+                logger.exception("磁力补集监控异常")
+            for _ in range(12):  # 60 秒一 tick
                 if not self.running:
                     return
                 await asyncio.sleep(5)

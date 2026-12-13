@@ -15,4 +15,31 @@ probe_*.py
 qr_resp.json
 login_qrcode.png
 *.log
+*.log.err
 push_via_api.py
+
+# 一次性运维脚本（批量修复/审计/补数据，不进仓库）
+_*.py
+_*.cmd
+_*.txt
+_code_backup_*/
+
+# 本地审计/扫描/差异产物（json / jsonl）
+cloud_*.json
+strm_*.json
+strm_*.jsonl
+strm_*.py
+tv_*.json
+tv_*.jsonl
+tv_*.py
+*_audit*.json*
+*_preview*.json
+*_diff*.json
+*_extra_*.json
+*_remote_paths*.json
+*expected*.json
+*_applied*.json
+*_orphans*.json
+
+# BigPan 冒烟等本地临时脚本
+bigpan_smoke.py

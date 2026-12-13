@@ -103,8 +103,7 @@
                         <!-- 移动端收起态：一行紧凑摘要，点击展开 -->
                         <div v-if="isMobile && statsCollapsed" class="stats-summary" @click="statsCollapsed = false">
                             <span class="ss-main"><el-icon><Film /></el-icon>媒体入库 <b>{{ stats.media_total }}</b> 部<template v-if="stats.media_episodes"> · {{ stats.media_episodes }} 集</template></span>
-                            <span class="ss-sub">总链接 {{ stats.total }} · 已完成 {{ stats.completed }}</span>
-                            <span class="ss-caret"><el-icon><ArrowDown /></el-icon></span>
+                            <span class="ss-expand"><span>展开</span><el-icon><ArrowDown /></el-icon></span>
                         </div>
                         <div v-show="!(isMobile && statsCollapsed)" class="stats-grid-wrap">
                             <div v-if="isMobile" class="stats-collapse-bar" @click="statsCollapsed = true">
@@ -128,12 +127,18 @@
                                     <el-radio-group v-model="mediaCategory" @change="loadMedia" class="cat-filter">
                                         <el-radio-button value=""><span class="cf-name">全部</span><span class="cf-num">{{ mediaCounts.all || mediaTotal }}</span></el-radio-button>
                                         <el-radio-button value="movie"><span class="cf-name">电影</span><span class="cf-num">{{ mediaCounts.movie }}</span></el-radio-button>
-                                        <el-radio-button value="tv"><span class="cf-name">电视剧</span><span class="cf-num">{{ mediaCounts.tv }}</span></el-radio-button>
+                                        <el-radio-button value="tv"><span class="cf-name">剧集</span><span class="cf-num">{{ mediaCounts.tv }}</span></el-radio-button>
                                         <el-radio-button value="variety"><span class="cf-name">综艺</span><span class="cf-num">{{ mediaCounts.variety }}</span></el-radio-button>
                                         <el-radio-button value="anime"><span class="cf-name">动漫</span><span class="cf-num">{{ mediaCounts.anime }}</span></el-radio-button>
                                         <el-radio-button value="cartoon"><span class="cf-name">动画片</span><span class="cf-num">{{ mediaCounts.cartoon }}</span></el-radio-button>
                                         <el-radio-button value="doc"><span class="cf-name">纪录片</span><span class="cf-num">{{ mediaCounts.doc }}</span></el-radio-button>
                                     </el-radio-group>
+                                    <el-select v-model="mediaMinYear" class="year-filter" size="small" title="按年份下限过滤海报墙">
+                                        <el-option v-for="o in YEAR_OPTIONS" :key="o.v" :label="o.l" :value="o.v"></el-option>
+                                    </el-select>
+                                    <el-select v-model="mediaSort" class="year-filter sort-filter" size="small" title="排序方式" @change="loadMedia">
+                                        <el-option v-for="o in SORT_OPTIONS" :key="o.v" :label="o.l" :value="o.v"></el-option>
+                                    </el-select>
                                 </div>
                                 <div class="media-tools">
                                     <el-input v-model="mediaKeyword" placeholder="搜索标题" clearable class="media-search" @keyup.enter="loadMedia" @clear="loadMedia">
@@ -162,8 +167,8 @@
                                 </span>
                             </div>
 
-                            <div class="poster-grid" v-if="groupedMedia.length" v-loading="loading">
-                                <div v-for="g in groupedMedia" :key="g.key" class="poster" @click="showMediaGroup(g)">
+                            <div class="poster-grid" v-if="filteredMedia.length" v-loading="loading">
+                                <div v-for="g in filteredMedia" :key="g.key" class="poster" @click="showMediaGroup(g)">
                                     <div class="poster-art" :class="'cat-' + g.representative.category">
                                         <img v-if="g.representative.poster_url" :src="g.representative.poster_url" :alt="g.representative.name" class="poster-img" loading="lazy"
                                             @error="e => e.target.style.display = 'none'">
@@ -171,12 +176,13 @@
                                             <span class="poster-letter">{{ (g.representative.name || '?')[0].toUpperCase() }}</span>
                                         </template>
                                         <span class="poster-cat">{{ catLabel(g.representative.category) }}</span>
-                                        <span v-if="g.isTv" class="poster-ep">{{ g.episodes.length > 1 ? g.episodes.length + ' 集' : 'S' + String(g.representative.season||1).padStart(2,'0') + 'E' + String(g.representative.episode||1).padStart(2,'0') }}</span>
-                                        <span v-else-if="g.episodes.length > 1" class="poster-ep">{{ g.episodes.length }} 源</span>
+                                        <span v-if="g.representative.provider && g.representative.provider !== '115'" class="poster-provider">{{ providerLabel(g.representative.provider) }}</span>
+                                        <span v-if="g.isTv" class="poster-ep">{{ g.episodeCount > 1 ? g.episodeCount + ' 集' : 'S' + String(g.representative.season||1).padStart(2,'0') + 'E' + String(g.representative.episode||1).padStart(2,'0') }}</span>
+                                        <span v-else-if="g.episodeCount > 1" class="poster-ep">{{ g.episodeCount }} 源</span>
                                         <span v-if="g.representative.rating" class="poster-rating"><el-icon><Star /></el-icon>{{ g.representative.rating }}</span>
                                     </div>
                                     <div class="poster-title" :title="g.representative.name">{{ g.representative.name }}</div>
-                                    <div class="poster-meta">{{ g.representative.year || '—' }} · {{ {ai:'AI', tmdb:'TMDB', regex:'规则'}[g.representative.identify_source] || '规则' }}</div>
+                                    <div class="poster-meta">{{ g.representative.year || '—' }} · {{ regionLabel(g.representative) }}</div>
                                 </div>
                             </div>
                             <div v-else class="empty-tip" style="padding:48px 0">
@@ -199,6 +205,9 @@
                                 </template>
                                 <template v-else-if="mediaKeyword">
                                     没找到「{{ mediaKeyword }}」。换个关键词试试，或先处理对应链接入库。
+                                </template>
+                                <template v-else-if="mediaMinYear && groupedMedia.length">
+                                    没有 {{ mediaMinYear }} 年及以后的作品。切换「全部年份」可看全部。
                                 </template>
                                 <template v-else>
                                     媒体库还是空的。处理过的链接会自动按规则入库，也可以点「扫描入库」补全。
@@ -345,6 +354,9 @@
                                 <el-input-number v-model="dramaNewTotal" :min="0" :max="2000" size="small" placeholder="总集数" controls-position="right" class="drama-total"></el-input-number>
                                 <el-button type="primary" round class="drama-add-btn" @click="addDrama" :loading="dramaBusy"><el-icon><Plus /></el-icon>添加追剧</el-button>
                                 <el-button round class="drama-refresh-btn" @click="loadDrama" :loading="dramaBusy"><el-icon><Refresh /></el-icon></el-button>
+                                <el-button round @click="openMagnetPreview()" :loading="magnetPreview.busy" title="盘搜磁力补缺集：云下载到网盘再永久分享，分享后删源">
+                                    <el-icon><Link /></el-icon>磁力补集
+                                </el-button>
                                 <div class="drama-notify-switch" title="追剧检查到新集入库时，在 AI 助手会话和 QQ 里发通知">
                                     <el-switch v-model="dramaNotify" size="small" @change="saveDramaNotify"
                                         active-text="新集通知" inactive-text="新集通知关"></el-switch>
@@ -662,17 +674,17 @@
                         <div class="cfg-row">
                             <label class="cfg-lbl">作品目录名模板</label>
                             <el-input v-model="libDirTemplate" placeholder="{title} ({year}) {tmdb-id}"></el-input>
-                            <div class="cfg-hint">魔法变量：{title} 标题 · {year} 年份 · {tmdb-id} TMDB 标记 · {quality} 画质 · {sxx}/{exx} 季/集号。默认渲染成「美人图 (2008) {tmdb-60192}」。</div>
+                            <div class="cfg-hint">魔法变量：{title} 标题 · {year} 年份 · {tmdb-id} TMDB 标记 · {quality} 画质 · {codec} 编码 · {audio} 音轨 · {season}/{episode} 季/集号 · {season_label} 多季前缀。默认渲染成「美人图 (2008) {tmdb-60192}」。</div>
                         </div>
                         <div class="cfg-row">
                             <label class="cfg-lbl">剧集文件名模板</label>
-                            <el-input v-model="libEpisodeTemplate" placeholder="{title} S{sxx}E{exx}【{quality}】"></el-input>
-                            <div class="cfg-hint">默认 {title} S{sxx}E{exx}【{quality}】，渲染成「无声的回响 S01E11【4K DV】.mkv」。</div>
+                            <el-input v-model="libEpisodeTemplate" placeholder="{title} {season_label}第{episode}集 {quality} {codec} {audio}"></el-input>
+                            <div class="cfg-hint">默认 {title} {season_label}第{episode}集 {quality} {codec} {audio}，渲染成「无声的回响 第11集 4K DV HEVC AAC.mkv」；多季作品渲染成「五十公里桃花坞 第2季 第3集 4K WEB-DL HEVC AAC.mkv」。</div>
                         </div>
                         <div class="cfg-row">
                             <label class="cfg-lbl">电影文件名模板</label>
-                            <el-input v-model="libMovieTemplate" placeholder="{title} ({year})【{quality}】"></el-input>
-                            <div class="cfg-hint">默认 {title} ({year})【{quality}】，渲染成「美人图 (2008)【1080p BluRay】.mkv」。</div>
+                            <el-input v-model="libMovieTemplate" placeholder="{title} ({year}) {quality} {codec} {audio}"></el-input>
+                            <div class="cfg-hint">默认 {title} ({year}) {quality} {codec} {audio}，渲染成「美人图 (2008) 1080p BluRay HEVC AAC.mkv」。</div>
                         </div>
                         <div class="cfg-row">
                             <div class="cfg-sw">
@@ -1033,9 +1045,66 @@
                             <div v-for="(r,i) in pansouResults" :key="i" class="ps-row">
                                 <div class="ps-row-top">
                                     <el-tag size="small" round :type="pansouStatusType(r.status)">{{ r.status }}</el-tag>
+                                    <span v-if="r.provider && r.provider !== '115'" class="ps-provider">{{ providerLabel(r.provider) }}</span>
                                     <span class="ps-title">{{ r.note || r.share_code }}</span>
                                 </div>
                                 <div class="ps-detail">{{ r.detail }}{{ r.files && r.files.length ? ' · ' + r.files.map(f => f.name).join('、') : '' }}</div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- 磁力补集：盘搜磁力 → 云下载 → 分享 → 删源 → STRM -->
+                <div class="card sb-card-module" :class="{open: fold.magnetFillCfg}">
+                    <div class="card-h" @click="toggleFold('magnetFillCfg')">
+                        <div class="ci"><el-icon><Link /></el-icon></div>
+                        <div class="grow"><h3>磁力补集</h3><div class="sub">磁力云下载补缺集，分享后删源</div></div>
+                        <span class="caret"><el-icon class="caret-icon"><ArrowDown /></el-icon></span>
+                    </div>
+                    <div class="card-b" v-show="fold.magnetFillCfg">
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">后台推进</label>
+                            <el-switch v-model="magnetFillCfg.enabled" @change="saveMagnetFillCfg"></el-switch>
+                            <span class="cfg-hint" style="margin-left:8px">{{ magnetFillCfg.enabled ? '开：每分钟推进一步任务' : '关：任务不会自动推进' }}</span>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">写 115</label>
+                            <el-switch v-model="magnetFillCfg.write_enabled" @change="saveMagnetFillCfg"></el-switch>
+                            <span class="cfg-hint" style="margin-left:8px;color:var(--danger)">默认关；关闭时「确认提交」一律 403。开启=允许创建云下载/分享/删文件。</span>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">分享后删源</label>
+                            <el-switch v-model="magnetFillCfg.delete_after_share" @change="saveMagnetFillCfg"></el-switch>
+                            <span class="cfg-hint" style="margin-left:8px">开：分享+STRM 完成后删除网盘源文件（分享直链仍可播）</span>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">允许合集</label>
+                            <el-switch v-model="magnetFillCfg.allow_pack" @change="saveMagnetFillCfg"></el-switch>
+                            <span class="cfg-hint" style="margin-left:8px">开：区间/整包磁力可提交（下载后只挑目标集分享）</span>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">日配额</label>
+                            <el-input-number v-model="magnetFillCfg.daily_quota" :min="0" :max="20" controls-position="right" style="width:120px"
+                                @change="saveMagnetFillCfg"></el-input-number>
+                            <span class="cfg-hint" style="margin-left:8px">每天最多新增几个下载任务</span>
+                        </div>
+                        <div class="cfg-row">
+                            <label class="cfg-lbl">追加黑名单</label>
+                            <el-input v-model="magnetFillBlacklistText" placeholder="逗号分隔，命中即拒" @change="saveMagnetFillCfg"></el-input>
+                        </div>
+                        <div class="cfg-row">
+                            <span class="cfg-hint">今日已用 {{ magnetFillQuota.used_today }}/{{ magnetFillQuota.daily_quota }} · 活跃 {{ magnetFillQuota.active }}</span>
+                            <span class="toolbar-spacer"></span>
+                            <el-button size="small" round @click="loadMagnetTasks" :loading="magnetPreview.busy">刷新任务</el-button>
+                        </div>
+                        <div v-if="magnetTasks.length" class="mf-task-list">
+                            <div v-for="t in magnetTasks" :key="t.id" class="mf-task-row">
+                                <span class="mf-task-title" :title="t.work_title">E{{ t.episode }} · {{ t.work_title }}</span>
+                                <el-tag size="small" :type="magnetTaskTag(t.status)">{{ magnetTaskText(t.status) }}</el-tag>
+                                <span class="mf-task-reason" v-if="t.fail_reason" :title="t.fail_reason">{{ t.fail_reason }}</span>
+                                <span class="toolbar-spacer"></span>
+                                <el-button v-if="magnetTaskRetryable(t.status)" size="small" text @click="retryMagnetTask(t)">重试</el-button>
+                                <el-button v-if="!magnetTaskFinal(t.status)" size="small" text type="danger" @click="cancelMagnetTask(t)">取消</el-button>
                             </div>
                         </div>
                     </div>
@@ -1427,13 +1496,9 @@
                             <el-tag v-if="selectedMedia.rating" size="small" type="warning" effect="dark" round style="margin-left:4px"><el-icon><Star /></el-icon>{{ selectedMedia.rating }}</el-tag>
                         </h3>
                         <p class="sub">{{ catLabel(selectedMedia.category) }}{{ selectedMedia.year ? ' · ' + selectedMedia.year : '' }}
-                            <el-tag v-if="selectedMedia.__episodeCount" size="small" round style="margin-left:6px">{{ selectedMedia.__isTv ? '共 ' + selectedMedia.__episodeCount + ' 集' : selectedMedia.__episodeCount + ' 个播放源' }}</el-tag>
-                            <el-tag v-else-if="isEpisodeCat(selectedMedia.category) && selectedMedia.season" size="small" round style="margin-left:6px">S{{ String(selectedMedia.season).padStart(2,'0') }}E{{ String(selectedMedia.episode||1).padStart(2,'0') }}</el-tag>
-                            <el-tag size="small" type="info" round style="margin-left:6px">{{ {ai:'AI', tmdb:'TMDB', regex:'规则'}[selectedMedia.identify_source] || '规则' }}</el-tag>
+                            <span v-if="selectedMedia.tmdb_id" class="tmdb-badge">TMDB #{{ selectedMedia.tmdb_id }}</span>
                         </p>
-                        <p class="sub" v-if="selectedMedia.original_name && selectedMedia.original_name !== selectedMedia.name">原名：{{ selectedMedia.original_name }}</p>
                         <p class="media-overview" v-if="selectedMedia.overview">{{ selectedMedia.overview }}</p>
-                        <p class="sub" v-if="selectedMedia.source_name">原文件：{{ selectedMedia.source_name }}</p>
                         <!-- 单条播放来源：留空=跟随全局侧栏设置 -->
                         <div class="media-play-source">
                             <span class="mps-label">播放来源</span>
@@ -1451,27 +1516,91 @@
                             <el-button type="success" round @click="playMedia(selectedMedia)" :disabled="!selectedMedia.source_link_id" v-if="!selectedMedia.__episodes || selectedMedia.__episodes.length<=1">
                                 <el-icon><VideoPlay /></el-icon>播放
                             </el-button>
-                            <el-button round @click="scrapeMediaOne(selectedMedia)" :loading="loading" title="TMDB 刮削中文名与海报"><el-icon><icon-picture /></el-icon>TMDB 识别</el-button>
+                            <el-button round @click="openTmdbSearch(selectedMedia)" :loading="loading" title="搜索 TMDB 手动绑定，纠正误识别/补海报"><el-icon><icon-picture /></el-icon>TMDB 识别</el-button>
                             <el-button round @click="aiRenameOne(selectedMedia)" :loading="loading"><el-icon><MagicStick /></el-icon>AI 重识别</el-button>
                             <el-button text type="danger" @click="removeMedia(selectedMedia)"><el-icon><Delete /></el-icon>移出</el-button>
                         </div>
                     </div>
                 </div>
-                <!-- 剧集分集 / 电影多源 列表 -->
+                <!-- 分集 / 多源 列表 -->
                 <div v-if="selectedMedia.__episodes && selectedMedia.__episodes.length > 1" class="episode-list">
-                    <div class="ep-list-title">{{ selectedMedia.__isTv ? '分集（' + selectedMedia.__episodes.length + '）' : '播放源（' + selectedMedia.__episodes.length + '）' }}</div>
-                    <div class="ep-grid" ref="epGridEl">
-                        <div v-for="(ep, idx) in selectedMedia.__episodes" :key="ep.id" class="ep-item"
-                            :class="{noplay: !ep.source_link_id, 'recent-ep': selectedMedia.__recentMediaId === ep.id}"
-                            @click="playMedia(ep)" :title="epTitle(ep)">
-                            <span class="ep-no">
-                                <span v-if="selectedMedia.__isTv && ep.__seasonLabel" class="ep-season">{{ ep.__seasonLabel }}</span>
-                                <span>{{ selectedMedia.__isTv ? (ep.__epLabel || 'E?') : ('源' + (idx+1)) }}</span>
-                                <span v-if="selectedMedia.__isTv && ep.__dupLabel" class="ep-dup">{{ ep.__dupLabel }}</span>
-                            </span>
-                            <span v-if="isDvMedia(ep)" class="ep-dv" title="杜比视界：浏览器播放会偏色，播放时将自动切换非 DV 版本">DV</span>
-                            <span class="ep-play"><el-icon><VideoPlay /></el-icon></span>
+                    <!-- 分集型：共 N 集 + 季切换(多季) + 集号格 -->
+                    <template v-if="selectedMedia.__isTv">
+                        <div class="ep-list-title" v-if="detailHasTotal">
+                            共 {{ selectedMedia.total_episodes }} 集
+                            <span class="ep-list-sub">已收 {{ detailOwnedCount }} 集<template v-if="selectedMedia.last_episode"> · 最新 E{{ String(selectedMedia.last_episode).padStart(2, '0') }}</template></span>
                         </div>
+                        <div class="ep-list-title" v-else>共 {{ detailOwnedCount }} 集</div>
+                        <div v-if="detailSeasons.length > 1" class="season-tabs">
+                            <span v-for="s in detailSeasons" :key="s"
+                                :class="['season-tab', {active: detailCurSeason === s}]"
+                                @click="detailCurSeason = s">{{ s === 0 ? '特别篇' : '第' + s + '季' }}</span>
+                        </div>
+                        <div class="ep-grid">
+                            <div v-for="ep in detailCurrentEps" :key="ep.id" class="ep-item"
+                                :class="{noplay: !ep.source_link_id, 'recent-ep': selectedMedia.__recentMediaId === ep.id}"
+                                @click="playMedia(ep)">
+                                <span class="ep-no">{{ Number(ep.episode) > 0 ? String(ep.episode).padStart(2, '0') : 'SP' }}</span>
+                                <span v-if="ep.__versions && ep.__versions.length > 1" class="ep-ver-badge" :title="ep.__versions.length + ' 个版本，点击选择'">{{ ep.__versions.length }}版</span>
+                                <span v-if="isDvMedia(ep)" class="ep-dv" title="杜比视界：浏览器播放会偏色，播放时将自动切换非 DV 版本">DV</span>
+                            </div>
+                        </div>
+                    </template>
+                    <!-- 电影多源 -->
+                    <template v-else>
+                        <div class="ep-list-title">{{ selectedMedia.__episodeCount }} 个播放源</div>
+                        <div class="ep-grid">
+                            <div v-for="(ep, idx) in selectedMedia.__episodes" :key="ep.id" class="ep-item"
+                                :class="{noplay: !ep.source_link_id, 'recent-ep': selectedMedia.__recentMediaId === ep.id}"
+                                @click="playMedia(ep)">
+                                <span class="ep-no">源{{ idx + 1 }}</span>
+                                <span v-if="isDvMedia(ep)" class="ep-dv">DV</span>
+                            </div>
+                        </div>
+                    </template>
+                </div>
+            </div>
+        </el-dialog>
+
+        <!-- TMDB 搜索绑定弹窗 -->
+        <el-dialog v-model="tmdbSearchVisible" title="绑定到 TMDB" :width="isMobile ? '94%' : '520px'">
+            <div class="tmdb-search-box">
+                <el-input v-model="tmdbSearchKw" placeholder="输入名称或 TMDB 编号搜索" clearable
+                    @keyup.enter="doTmdbSearch" :loading="tmdbSearchBusy">
+                    <template #append>
+                        <el-button @click="doTmdbSearch" :loading="tmdbSearchBusy">搜索</el-button>
+                    </template>
+                </el-input>
+                <div class="tmdb-auto-hint">找不到可直接输 TMDB 编号（如 67063）；或
+                    <el-button link type="primary" @click="scrapeMediaOne(tmdbSearchTarget); tmdbSearchVisible=false">按原名自动识别</el-button>
+                </div>
+            </div>
+            <div class="tmdb-cand-list" v-loading="tmdbSearchBusy">
+                <div v-if="!tmdbCandidates.length && !tmdbSearchBusy" class="tmdb-empty">无结果，换个关键词试试</div>
+                <div v-for="c in tmdbCandidates" :key="c.tmdb_id + c.media_type" class="tmdb-cand"
+                    :class="{active: tmdbSearchTarget && tmdbSearchTarget.tmdb_id == c.tmdb_id}">
+                    <img v-if="c.poster_url" :src="c.poster_url" class="tmdb-cand-poster" referrerpolicy="no-referrer" />
+                    <div v-else class="tmdb-cand-poster tmdb-cand-noposter">无海报</div>
+                    <div class="tmdb-cand-info">
+                        <div class="tmdb-cand-name">{{ c.name }}<span v-if="c.year" class="tmdb-cand-year"> ({{ c.year }})</span></div>
+                        <div class="tmdb-cand-meta">{{ c.media_type === 'tv' ? '剧集' : '电影' }} · TMDB #{{ c.tmdb_id }}<span v-if="c.rating"> · ★{{ c.rating }}</span></div>
+                        <div v-if="c.original_name && c.original_name !== c.name" class="tmdb-cand-orig">{{ c.original_name }}</div>
+                        <div v-if="c.overview" class="tmdb-cand-overview">{{ c.overview }}</div>
+                    </div>
+                    <el-button type="primary" size="small" round @click="bindTmdbCandidate(c)" :loading="tmdbBindBusy">绑定</el-button>
+                </div>
+            </div>
+        </el-dialog>
+
+        <!-- 同集多版本选择弹窗 -->
+        <el-dialog v-model="versionPicker.visible" :title="'选择播放版本 · ' + versionPicker.epLabel" :width="isMobile ? '92%' : '420px'">
+            <div class="ver-pick-list">
+                <div v-for="(v, i) in versionPicker.versions" :key="v.id" class="ver-pick-item" @click="playVersion(v)">
+                    <div class="ver-pick-name">{{ v.source_name || v.strm_name || ('版本 ' + (i+1)) }}</div>
+                    <div class="ver-pick-meta">
+                        <span v-if="versionQuality(v)" class="ver-pick-q">{{ versionQuality(v) }}</span>
+                        <span v-if="isDvMedia(v)" class="ver-pick-dv">DV</span>
+                        <span v-if="v.quality">{{ v.quality }}</span>
                     </div>
                 </div>
             </div>
@@ -1532,13 +1661,69 @@
                 @loadedmetadata="onVideoLoaded" @timeupdate="onVideoTimeUpdate"
                 @pause="flushProgress" @ended="onVideoEnded"
                 style="width:100%;max-height:80vh;background:#000;border-radius:6px"></video>
-            <p class="sub" style="margin:10px 0 0">浏览器不支持该编码（如 HEVC/H.265）会黑屏；杜比视界（DV）片源会偏紫绿——点「外部播放器打开」用 VLC / Infuse 播放即可正常显示。</p>
+            <p class="sub" style="margin:10px 0 0">浏览器不支持该视频编码（如 HEVC/H.265）会黑屏；杜比视界（DV）片源会偏紫绿；<b>DTS / TrueHD 音轨浏览器解不了会无声</b>——点「外部播放器打开」用 VLC / Infuse 播放即可正常显示和出声。</p>
             <template #footer>
                 <a v-if="playerUrl" :href="playerUrl" target="_blank" rel="noopener"
                     style="text-decoration:none">
                     <el-button type="primary" plain>外部播放器打开（复制此地址到 VLC/Infuse）</el-button>
                 </a>
                 <el-button @click="closePlayer">关闭</el-button>
+            </template>
+        </el-dialog>
+
+        <!-- 磁力补集：预演弹窗（零写入，勾选后才允许提交） -->
+        <el-dialog v-model="magnetPreview.visible" title="磁力补集预演" :width="isMobile ? '96%' : '820px'"
+            top="4vh" destroy-on-close>
+            <div class="mf-head">
+                <el-input v-model="magnetPreview.title" placeholder="作品名，例如 凡人修仙传" style="max-width:260px"
+                    @keyup.enter="runMagnetPreview"></el-input>
+                <el-input v-model="magnetPreview.episodesText" placeholder="只补指定集，如 198,202（留空=全部缺集）"
+                    style="max-width:280px"></el-input>
+                <el-button type="primary" round :loading="magnetPreview.busy" @click="runMagnetPreview">
+                    <el-icon><Search /></el-icon>预演
+                </el-button>
+            </div>
+            <div v-if="magnetPreview.busy" class="mf-loading">正在搜盘搜磁力并跑内容门…</div>
+            <template v-else>
+                <div v-if="magnetPreview.missing.length" class="mf-missing">
+                    <span class="mf-chip" v-for="e in magnetPreview.missing" :key="e">第 {{ e }} 集</span>
+                </div>
+                <div v-if="magnetPreview.message" class="cfg-hint" style="margin:8px 0">{{ magnetPreview.message }}</div>
+                <el-table v-if="magnetPreview.candidates.length" :data="magnetPreview.candidates"
+                    size="small" stripe max-height="360" @selection-change="onMagnetSelect">
+                    <el-table-column type="selection" width="42"></el-table-column>
+                    <el-table-column label="集" width="56">
+                        <template #default="s">E{{ s.row.episode }}</template>
+                    </el-table-column>
+                    <el-table-column prop="note" label="磁力标题" show-overflow-tooltip min-width="260"></el-table-column>
+                    <el-table-column label="来源" width="100">
+                        <template #default="s">{{ s.row.source || '-' }}</template>
+                    </el-table-column>
+                    <el-table-column label="门" width="70">
+                        <template #default="s">
+                            <el-tag v-if="s.row.gate.weak" size="small" type="warning">弱匹配</el-tag>
+                            <el-tag v-else size="small" type="success">通过</el-tag>
+                        </template>
+                    </el-table-column>
+                </el-table>
+                <div v-if="magnetPreview.rejected && Object.keys(magnetPreview.rejected).length" class="mf-rejected">
+                    <div class="mf-rej-title">以下缺集没有通过的候选（拒绝原因样本）：</div>
+                    <div v-for="(reasons, ep) in magnetPreview.rejected" :key="ep" class="mf-rej-row">
+                        <b>E{{ ep }}</b>
+                        <span>{{ (reasons || []).join('；') || '-' }}</span>
+                    </div>
+                </div>
+                <p class="mf-warn">⚠ 提交会真实创建 115 云下载任务并占用网盘空间与离线配额；下载后必须通过
+                    Gate2 文件校验、预审通过后才会建永久分享。分享成功后按配置删除网盘源文件（只保留 STRM）。</p>
+                <div class="mf-actions">
+                    <span class="mf-quota">今日配额 {{ magnetPreview.quota.used_today }}/{{ magnetPreview.quota.daily_quota }}，活跃任务 {{ magnetPreview.quota.active }}</span>
+                    <span class="toolbar-spacer"></span>
+                    <el-button round @click="magnetPreview.visible = false">关闭</el-button>
+                    <el-button type="primary" round :disabled="!magnetPreview.selected.length"
+                        :loading="magnetPreview.submitting" @click="runMagnetFill">
+                        确认提交 {{ magnetPreview.selected.length ? '(' + magnetPreview.selected.length + ')' : '' }}
+                    </el-button>
+                </div>
             </template>
         </el-dialog>
     </div>

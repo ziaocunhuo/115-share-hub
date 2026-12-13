@@ -640,6 +640,193 @@ class P115Client:
             logger.warning("115 上传失败: %s", resp)
         return resp
 
+    # ---------- 云下载（离线下载）----------
+    # 桥接 p115client 的 clouddownload_* 接口（延迟导入，照 upload_file 范式）。
+    # 所有方法返回统一结构，绝不把 115 的 HTML/异常抛给调用方：
+    #   {"ok": bool, "errno": int|None, "message": str, "raw": Any}
+    # 磁力补集的状态机靠 ok + raw 里的任务字段推进。
+
+    @staticmethod
+    def _cloud_json(resp: Any) -> Dict[str, Any]:
+        """把 p115client 的云下载响应归一化成 {"ok","errno","message","raw"}。"""
+        if isinstance(resp, str):
+            text = resp.strip()
+            if not text:
+                return {"ok": False, "errno": None, "message": "115 返回空响应", "raw": resp}
+            if text.lstrip()[:1] == "<":
+                return {"ok": False, "errno": None,
+                        "message": "115 返回 HTML（风控或登录态失效）", "raw": resp[:200]}
+            try:
+                resp = json.loads(text)
+            except ValueError:
+                return {"ok": False, "errno": None,
+                        "message": f"115 返回非 JSON：{text[:100]}", "raw": resp[:200]}
+        if not isinstance(resp, dict):
+            return {"ok": False, "errno": None,
+                    "message": f"115 返回类型异常：{type(resp).__name__}", "raw": resp}
+        errno = resp.get("errno")
+        if errno is None:
+            errno = resp.get("errcode")
+        try:
+            errno = int(errno) if errno is not None else None
+        except (TypeError, ValueError):
+            errno = None
+        state = resp.get("state")
+        if state is None:
+            state = resp.get("success")
+        ok = bool(state) if state is not None else False
+        if errno not in (None, 0):
+            ok = False
+        msg = str(resp.get("message") or resp.get("msg") or resp.get("error")
+                  or resp.get("error_msg") or "")
+        if not msg:
+            inner = resp.get("data")
+            if isinstance(inner, dict):
+                msg = str(inner.get("error_msg") or inner.get("message")
+                          or inner.get("msg") or "")
+        return {"ok": ok, "errno": errno, "message": msg, "raw": resp}
+
+    def _cloud_client(self):
+        """构造临时的 p115client 实例（不抢本实例 httpx 会话）。"""
+        import p115client as _p115pkg  # 延迟导入，未安装时不影响其余功能
+        if not self.cookies:
+            raise RuntimeError("115 未登录，无法操作云下载")
+        return _p115pkg.P115Client(self.cookies)
+
+    def cloud_download_add_url(self, magnet: str, wp_path_id: str,
+                               savepath: str = "") -> Dict[str, Any]:
+        """添加一条云下载任务（磁力/HTTP/FTP 均可，这里只用于磁力）。
+
+        :param wp_path_id: 保存目录 cid；空串表示用 115 默认目录
+        :return: _cloud_json 结构；"任务已存在" 由调用方按 raw 判定为幂等成功
+        """
+        try:
+            c = self._cloud_client()
+            payload: Dict[str, Any] = {"url[0]": str(magnet or "").strip()}
+            if wp_path_id:
+                payload["wp_path_id"] = str(wp_path_id)
+            if savepath:
+                payload["savepath"] = str(savepath)
+            return self._cloud_json(c.clouddownload_task_add_urls(payload))
+        except Exception as e:
+            logger.warning("云下载添加任务失败: %s", e)
+            return {"ok": False, "errno": None, "message": f"添加云下载任务异常: {e}", "raw": None}
+
+    def cloud_download_task_list(self, page: int = 1, page_size: int = 30,
+                                 stat: int = 0) -> Dict[str, Any]:
+        """云下载任务列表。
+
+        :param stat: <=0 全部；1-9 已失败；10-11 已完成；12 进行中
+        """
+        try:
+            c = self._cloud_client()
+            return self._cloud_json(c.clouddownload_task_list(
+                {"page": int(page), "page_size": int(page_size), "stat": int(stat)}))
+        except Exception as e:
+            logger.warning("云下载任务列表失败: %s", e)
+            return {"ok": False, "errno": None, "message": f"查询云下载任务异常: {e}", "raw": None}
+
+    def cloud_download_task(self, info_hash: str) -> Dict[str, Any]:
+        """按 info_hash 查单个云下载任务。"""
+        try:
+            c = self._cloud_client()
+            return self._cloud_json(c.clouddownload_task(
+                {"info_hash": str(info_hash or "").strip()}))
+        except Exception as e:
+            logger.warning("云下载任务查询失败: %s", e)
+            return {"ok": False, "errno": None, "message": f"查询云下载任务异常: {e}", "raw": None}
+
+    def cloud_download_quota(self) -> Dict[str, Any]:
+        """云下载配额信息（简略）。"""
+        try:
+            c = self._cloud_client()
+            return self._cloud_json(c.clouddownload_quota_info())
+        except Exception as e:
+            logger.warning("云下载配额查询失败: %s", e)
+            return {"ok": False, "errno": None, "message": f"查询云下载配额异常: {e}", "raw": None}
+
+    @staticmethod
+    def cloud_task_status(resp: Dict[str, Any]) -> Dict[str, Any]:
+        """解析云下载任务的完成语义（实测优先用语义字段，不信裸数字）。
+
+        115 ac=get_user_task 实测返回（2026-12-03）：
+            成功：{"status":1,"percentDone":100,"display_status":"finished",
+                   "status_text":"下载成功","file_id":...,"size":...,"name":...}
+        失败/进行中的数字含义在不同接口不一致，因此这里以
+        display_status / status_text / percentDone 为主，数字仅做兜底。
+
+        :return: {"state": "done"|"failed"|"running"|"unknown",
+                  "percent": int, "text": str, "stat": int|None}
+        """
+        if not isinstance(resp, dict):
+            return {"state": "unknown", "percent": 0, "text": "", "stat": None}
+        raw = resp.get("raw") if isinstance(resp.get("raw"), dict) else resp
+        if not isinstance(raw, dict):
+            return {"state": "unknown", "percent": 0, "text": "", "stat": None}
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        if not isinstance(data, dict):
+            return {"state": "unknown", "percent": 0, "text": "", "stat": None}
+
+        text = str(data.get("status_text") or data.get("message") or "")
+        display = str(data.get("display_status") or "").lower()
+        try:
+            percent = int(float(data.get("percentDone") or data.get("percent")
+                                 or data.get("display_percent") or 0))
+        except (TypeError, ValueError):
+            percent = 0
+        stat = None
+        for key in ("status", "stat", "task_status"):
+            v = data.get(key)
+            if v is None:
+                continue
+            try:
+                stat = int(v)
+                break
+            except (TypeError, ValueError):
+                continue
+
+        state = "unknown"
+        if display in ("finished", "success", "completed", "done"):
+            state = "done"
+        elif display in ("failed", "error", "fail"):
+            state = "failed"
+        elif display in ("downloading", "running", "pending", "waiting"):
+            state = "running"
+        elif "成功" in text or "完成" in text:
+            state = "done"
+        elif "失败" in text or "错误" in text:
+            state = "failed"
+        elif percent >= 100:
+            state = "done"
+        elif stat is not None:
+            # 数字兜底：实测 1 = 成功；进行中为 0/12；失败多为 >=2 的其它值
+            if stat == 1:
+                state = "done"
+            elif stat in (0, 12):
+                state = "running"
+            else:
+                state = "failed"
+        return {"state": state, "percent": percent, "text": text, "stat": stat}
+
+    @staticmethod
+    def cloud_task_file(resp: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """从云下载任务响应里提取文件信息 {file_id, name, size}（可能为空）。"""
+        if not isinstance(resp, dict):
+            return None
+        raw = resp.get("raw") if isinstance(resp.get("raw"), dict) else resp
+        if not isinstance(raw, dict):
+            return None
+        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+        if not isinstance(data, dict):
+            return None
+        fid = data.get("file_id") or data.get("fileid") or data.get("fid")
+        name = data.get("file_name") or data.get("name") or data.get("n")
+        size = data.get("file_size") or data.get("size") or data.get("s") or 0
+        if not fid and not name:
+            return None
+        return {"file_id": str(fid) if fid else "", "name": str(name or ""),
+                "size": int(size or 0)}
+
     @staticmethod
     def clear_user_key_cache():
         """清掉 p115client 本地缓存的 user_key。

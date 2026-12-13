@@ -26,9 +26,10 @@
 from typing import Any, Dict, List, Optional
 
 # ---- 分类键 → 中文名 ----
+# tv 用「剧集」（与 tgto123/外部媒体库目录名一致）；「电视剧」作为反向 alias 仍可归一化。
 CATEGORY_LABELS = {
     "movie": "电影",
-    "tv": "电视剧",
+    "tv": "剧集",
     "variety": "综艺",
     "anime": "动漫",
     "cartoon": "动画片",

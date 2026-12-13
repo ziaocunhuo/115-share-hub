@@ -86,6 +86,12 @@ def init_db():
             "ALTER TABLE share_links ADD COLUMN my_receive_code TEXT",
             "ALTER TABLE share_links ADD COLUMN file_fp TEXT",
             "ALTER TABLE share_links ADD COLUMN file_sha TEXT",
+            # 来源分享里目标文件的精确 fid（不转存模式专用）。
+            # 播放时通道② source_share 用它做 direct_fid，跳过对大分享的递归翻页定位
+            # （既秒级命中，又避免 count 不准导致的漏集/播错集）。
+            # ⚠️ 绝不能复用 saved_file_id：那个字段非空会激活 rebuild_share/own_file
+            # 通道，拿一个非本账号 fid 去 create_share 会把账号推向 4200040 风控。
+            "ALTER TABLE share_links ADD COLUMN source_file_id TEXT",
             # 媒体库 TMDB 刮削字段
             "ALTER TABLE media_items ADD COLUMN poster_url TEXT",
             "ALTER TABLE media_items ADD COLUMN overview TEXT",
@@ -111,6 +117,8 @@ def init_db():
         try:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_share_links_fp ON share_links(file_fp)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_share_links_sha ON share_links(file_sha)")
+            # 不转存导入行的来源分享定位键
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_share_links_src ON share_links(share_code, source_file_id)")
         except sqlite3.OperationalError:
             pass
 
@@ -154,6 +162,25 @@ def init_db():
             conn.execute("CREATE INDEX IF NOT EXISTS idx_media_cat ON media_items(category)")
         except sqlite3.OperationalError:
             pass
+
+        # TMDB 作品级元数据：按 tmdb_id 存「总集数 / 总季数 / 最新一集 / 出品地区」，
+        # 不冗余到 media_items 每行（一部 100 集剧只需一行）。fetched_at 区分
+        # 「已抓取但 movie 没有总集数（total 为 NULL）」与「从未抓取」。
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS tmdb_meta (
+                tmdb_id TEXT PRIMARY KEY,
+                total_episodes INTEGER,
+                total_seasons INTEGER,
+                last_episode INTEGER,
+                origin_country TEXT,
+                fetched_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # 迁移：旧库 tmdb_meta 已存在时补 origin_country 列
+        try:
+            conn.execute("ALTER TABLE tmdb_meta ADD COLUMN origin_country TEXT")
+        except sqlite3.OperationalError:
+            pass  # 列已存在
 
         # WebDAV 外部连接表
         conn.execute("""
@@ -254,12 +281,63 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # 磁力补集：盘搜磁力 → 115 云下载 → 永久分享 → 删源 → STRM 的任务流水
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS magnet_fill_tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_title TEXT NOT NULL,
+                tmdb_id TEXT,
+                category TEXT,
+                season INTEGER DEFAULT 1,
+                episode INTEGER NOT NULL,
+                work_year INTEGER,
+                info_hash TEXT NOT NULL,
+                magnet_url TEXT NOT NULL,
+                source_note TEXT,
+                source_plugin TEXT,
+                guard_stage TEXT DEFAULT '',
+                guard_json TEXT,
+                status TEXT DEFAULT 'pending',
+                fail_reason TEXT,
+                retry_count INTEGER DEFAULT 0,
+                next_retry_at TIMESTAMP,
+                cloud_state TEXT,
+                cloud_file_id TEXT,
+                cloud_file_name TEXT,
+                cloud_file_size INTEGER,
+                share_link_id INTEGER,
+                my_share_code TEXT,
+                my_receive_code TEXT,
+                my_share_link TEXT,
+                audit_status TEXT DEFAULT 'unknown',
+                strm_path TEXT,
+                source_deleted INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        try:
+            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_mft "
+                         "ON magnet_fill_tasks(info_hash, tmdb_id, season, episode)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_mft_status "
+                         "ON magnet_fill_tasks(status)")
+        except sqlite3.OperationalError:
+            pass
+
 
 @contextmanager
 def get_db():
     """获取数据库连接"""
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
+    # 读请求撞上写锁（如后台批量补海报）时最多等 15s，而不是立刻抛
+    # "database is locked" → 前端列表加载失败后不重试，用户就看到空库。
+    # WAL 模式下读写本不互斥，这里是兜底防止 checkpoint / 大事务瞬间的锁竞争。
+    try:
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass
     try:
         yield conn
         conn.commit()
@@ -283,15 +361,18 @@ class ShareLinkModel:
         file_type: Optional[str] = None,
         file_fp: Optional[str] = None,
         file_sha: Optional[str] = None,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        source_file_id: Optional[str] = None,
     ) -> int:
         """创建分享链接记录"""
         with get_db() as conn:
             cursor = conn.execute("""
                 INSERT INTO share_links
-                (original_link, share_code, receive_code, file_name, file_size, file_type, file_fp, file_sha, notes)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (original_link, share_code, receive_code, file_name, file_size, file_type, file_fp, file_sha, notes))
+                (original_link, share_code, receive_code, file_name, file_size, file_type,
+                 file_fp, file_sha, notes, source_file_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (original_link, share_code, receive_code, file_name, file_size, file_type,
+                  file_fp, file_sha, notes, source_file_id))
             return cursor.lastrowid
 
     @staticmethod
@@ -352,7 +433,8 @@ class ShareLinkModel:
         my_receive_code: Optional[str] = None,
         audit_status: Optional[str] = None,
         strm_path: Optional[str] = None,
-        notes: Optional[str] = None
+        notes: Optional[str] = None,
+        source_file_id: Optional[str] = None,
     ):
         """更新分享链接记录"""
         updates = []
@@ -385,10 +467,13 @@ class ShareLinkModel:
         if strm_path is not None:
             updates.append("strm_path = ?")
             values.append(strm_path)
+        if source_file_id is not None:
+            updates.append("source_file_id = ?")
+            values.append(source_file_id)
         if notes is not None:
             updates.append("notes = ?")
             values.append(notes)
-        
+
         if updates:
             updates.append("updated_at = CURRENT_TIMESTAMP")
             values.append(id)
@@ -641,33 +726,50 @@ class MediaModel:
                file_size: Optional[int] = None, identify_source: str = "regex",
                poster_url: Optional[str] = None, overview: Optional[str] = None,
                rating: Optional[float] = None, tmdb_id: Optional[str] = None,
-               version: int = 1, quality: str = "") -> int:
-        """按 (name, season, episode, category, version) 去重入库；已存在则更新。
+               version: int = 1, quality: str = "", provider: str = "115") -> int:
+        """按「有 tmdb_id 时 (tmdb_id, season, episode, version)、无则退化到
+           (name, year, season, episode, version)」去重入库；已存在则更新。
+
+        为什么去重键必须含 tmdb_id：旧键 (name, category, season, episode, version)
+        不含年份，同名不同年的作品（如《倩女幽魂》1987 vs 2011）会被合并成一条，
+        后入库者的 strm_path 覆盖前者 → 前者在库里"消失"。tmdb_id 是作品的稳定唯一
+        标识，优先用它才能避免误并。
 
         poster_url/overview/rating/tmdb_id 为 None 时不触碰（保留旧值）；
         UPDATE 分支仅在值非空时写入，避免刮削失败的空串覆盖掉已有封面。
 
         version 用于区分同一部作品的多个版本（同一集的 4K / 1080p 各存一条）。
+        provider 参数仅为兼容旧调用方保留，不再落库（多网盘功能已回滚）。
         """
+        ver = int(version or 1)
+        tid = (tmdb_id or "").strip()
         with get_db() as conn:
-            row = conn.execute(
-                "SELECT id FROM media_items WHERE name=? AND category=? AND IFNULL(season,0)=IFNULL(?,0) "
-                "AND IFNULL(episode,0)=IFNULL(?,0) AND IFNULL(version,1)=?",
-                (name, category, season, episode, int(version or 1)),
-            ).fetchone()
-            if not row:
-                # 分类被重新判定过（movie→anime 之类）时，同一条作品会因 category 不同
-                # 落到「精确匹配」之外 → 变成两条重复记录。
-                # 这里放宽到 (name, season, episode, version)，把旧行的 category 更新掉。
+            row = None
+            if tid:
+                # 优先按 tmdb_id 精确匹配（同一作品跨分类重判也能命中）
                 row = conn.execute(
-                    "SELECT id FROM media_items WHERE name=? AND IFNULL(season,0)=IFNULL(?,0) "
+                    "SELECT id FROM media_items WHERE IFNULL(tmdb_id,'')=? "
+                    "AND IFNULL(season,0)=IFNULL(?,0) AND IFNULL(episode,0)=IFNULL(?,0) "
+                    "AND IFNULL(version,1)=? ORDER BY id LIMIT 1",
+                    (tid, season, episode, ver),
+                ).fetchone()
+            if not row:
+                # 无 tmdb_id 或未命中 → 退化到 名称+年份（同名不同年不再误并）
+                row = conn.execute(
+                    "SELECT id FROM media_items WHERE name=? AND IFNULL(year,0)=IFNULL(?,0) "
+                    "AND category=? AND IFNULL(season,0)=IFNULL(?,0) "
                     "AND IFNULL(episode,0)=IFNULL(?,0) AND IFNULL(version,1)=? "
                     "ORDER BY id LIMIT 1",
-                    (name, season, episode, int(version or 1)),
+                    (name, year, category, season, episode, ver),
                 ).fetchone()
-                if row:
-                    conn.execute("UPDATE media_items SET category=? WHERE id=?",
-                                 (category, row["id"]))
+            if not row and tid:
+                # 兜底：tmdb 行存在但 season/episode/version 对不上（极少数脏数据），
+                # 放宽到同 tmdb 同版本，取最近一条并更新季集，避免插出重复作品。
+                row = conn.execute(
+                    "SELECT id FROM media_items WHERE IFNULL(tmdb_id,'')=? "
+                    "AND IFNULL(version,1)=? ORDER BY id DESC LIMIT 1",
+                    (tid, ver),
+                ).fetchone()
             if row:
                 sets = ["original_name=IFNULL(?, original_name)", "year=IFNULL(?, year)",
                         "source_link_id=IFNULL(?, source_link_id)",
@@ -710,6 +812,39 @@ class MediaModel:
             return dict(row) if row else None
 
     @staticmethod
+    def get_work_group(media_id: int) -> List[Dict[str, Any]]:
+        """返回与某条媒体同属一个作品的全部行（前端 groupedMedia 的聚合口径）。
+
+        聚合键：有 tmdb_id 按 tmdb_id；否则按 name（+year，电影）。
+        用于「重新识别/绑定」时把元数据同步到整部剧的所有集。
+        """
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT name, year, category, tmdb_id FROM media_items WHERE id=?",
+                (media_id,)).fetchone()
+            if not row:
+                return []
+            tid = (row["tmdb_id"] or "").strip()
+            if tid:
+                return [dict(r) for r in conn.execute(
+                    "SELECT * FROM media_items WHERE IFNULL(NULLIF(tmdb_id,''),'')=? "
+                    "ORDER BY id", (tid,))]
+            name = (row["name"] or "").strip()
+            if not name:
+                return [dict(row)]
+            is_ep = row["category"] in ("tv", "variety", "anime", "cartoon", "doc")
+            if is_ep:
+                return [dict(r) for r in conn.execute(
+                    "SELECT * FROM media_items WHERE IFNULL(name,'')=? ORDER BY id", (name,))]
+            yr = row["year"]
+            if yr:
+                return [dict(r) for r in conn.execute(
+                    "SELECT * FROM media_items WHERE IFNULL(name,'')=? AND IFNULL(year,0)=? "
+                    "ORDER BY id", (name, yr))]
+            return [dict(r) for r in conn.execute(
+                "SELECT * FROM media_items WHERE IFNULL(name,'')=? ORDER BY id", (name,))]
+
+    @staticmethod
     def find_by_source_link(link_id: int) -> Optional[Dict[str, Any]]:
         with get_db() as conn:
             row = conn.execute(
@@ -719,7 +854,8 @@ class MediaModel:
 
     @staticmethod
     def list_all(category: Optional[str] = None, keyword: Optional[str] = None,
-                 limit: int = 500, offset: int = 0) -> List[Dict[str, Any]]:
+                 limit: int = 100000, offset: int = 0,
+                 provider: Optional[str] = None) -> List[Dict[str, Any]]:
         sql = "SELECT * FROM media_items WHERE 1=1"
         params: List[Any] = []
         if category:
@@ -729,6 +865,97 @@ class MediaModel:
             sql += " AND (name LIKE ? OR IFNULL(original_name,'') LIKE ?)"
             params += [f"%{keyword}%", f"%{keyword}%"]
         sql += " ORDER BY name ASC LIMIT ? OFFSET ?"
+        params += [limit, offset]
+        with get_db() as conn:
+            rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        # 附加 TMDB 作品级元数据（总集数/总季数/最新一集），让前端详情能直接展示。
+        # 按 tmdb_id 批量取一次，再合并到各行，避免 N 次查询。
+        tids = list({r.get("tmdb_id") for r in rows if r.get("tmdb_id")})
+        meta_map = TmdbMetaModel.get_multi(tids) if tids else {}
+        for r in rows:
+            tid = r.get("tmdb_id")
+            m = meta_map.get(tid) if tid else None
+            if m:
+                r["total_episodes"] = m["total_episodes"]
+                r["total_seasons"] = m["total_seasons"]
+                r["last_episode"] = m["last_episode"]
+                r["origin_country"] = m.get("origin_country") or ""
+            else:
+                r["total_episodes"] = None
+                r["total_seasons"] = None
+                r["last_episode"] = None
+                r["origin_country"] = ""
+        return rows
+
+    @staticmethod
+    def list_works(category: Optional[str] = None, keyword: Optional[str] = None,
+                   sort: str = "name", limit: int = 100000, offset: int = 0,
+                   provider: Optional[str] = None) -> List[Dict[str, Any]]:
+        """海报墙列表：每部作品只返回一条代表行（瘦身，避免全量 4 万行）。
+
+        聚合键与前端 groupedMedia / _WORK_KEY_SQL 完全一致。每组用窗口函数
+        ROW_NUMBER 取代表行（有播放源 > 有海报 > 有 tmdb_id > id 大），
+        绝不跨列拼接，保证代表行字段来自同一行。
+        sort: name(默认,名称升序) / rating(评分降,0分沉底) / newest(最大id降)
+              / hottest(播放历史次数降,无历史沉底)。
+        """
+        wk = MediaModel._WORK_KEY_SQL
+        where = "WHERE 1=1"
+        params: List[Any] = []
+        if category:
+            where += " AND category=?"
+            params.append(category)
+        if provider:
+            where += " AND provider=?"
+            params.append(provider)
+        if keyword:
+            where += " AND (name LIKE ? OR IFNULL(original_name,'') LIKE ?)"
+            params += [f"%{keyword}%", f"%{keyword}%"]
+
+        # 代表行优先级：有播放源 > 有海报 > 有 tmdb_id > id 大
+        rn_order = ("(source_link_id IS NOT NULL) DESC, "
+                    "(IFNULL(poster_url,'')<>'') DESC, "
+                    "(IFNULL(tmdb_id,'')<>'') DESC, id DESC")
+
+        order_map = {
+            "rating": "_has_rating DESC, rating DESC, name ASC",
+            "newest": "_gmax DESC",
+            "hottest": "COALESCE(ph._plays,0) DESC, _gmax DESC",
+        }
+        order_sql = order_map.get(sort, "name ASC")
+
+        # hottest 需关联播放历史按 work_key 统计播放次数
+        hot_join = ""
+        play_col = "0 AS play_count"
+        if sort == "hottest":
+            hot_join = ("LEFT JOIN (SELECT work_key, COUNT(*) AS _plays "
+                        "FROM play_history GROUP BY work_key) ph "
+                        "ON ph.work_key = rep.work_key")
+            play_col = "COALESCE(ph._plays, 0) AS play_count"
+
+        sql = f"""
+        SELECT rep.id, rep.name, rep.year, rep.category, rep.season, rep.episode,
+               rep.source_link_id, rep.tmdb_id, rep.poster_url, rep.rating,
+               rep.quality, rep.original_name,
+               t.origin_country, t.total_episodes, t.total_seasons, t.last_episode,
+               rep.work_key, rep._episode_count, rep._gmax,
+               {play_col}
+        FROM (
+            SELECT m.*,
+                   {wk} AS work_key,
+                   COUNT(*) OVER (PARTITION BY {wk}) AS _episode_count,
+                   MAX(m.id) OVER (PARTITION BY {wk}) AS _gmax,
+                   CASE WHEN IFNULL(m.rating,0) > 0 THEN 1 ELSE 0 END AS _has_rating,
+                   ROW_NUMBER() OVER (PARTITION BY {wk} ORDER BY {rn_order}) AS _rn
+            FROM media_items m
+            {where}
+        ) rep
+        LEFT JOIN tmdb_meta t ON IFNULL(rep.tmdb_id,'')<>'' AND rep.tmdb_id = t.tmdb_id
+        {hot_join}
+        WHERE rep._rn = 1
+        ORDER BY {order_sql}
+        LIMIT ? OFFSET ?
+        """
         params += [limit, offset]
         with get_db() as conn:
             return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -806,7 +1033,7 @@ class MediaModel:
                rating: Optional[float] = None, tmdb_id: Optional[str] = None,
                original_name: Optional[str] = None, file_size: Optional[int] = None,
                source_name: Optional[str] = None, quality: Optional[str] = None,
-               play_source: Optional[str] = None):
+               play_source: Optional[str] = None, provider: Optional[str] = None):
         updates, values = [], []
         for col, val in (("name", name), ("year", year), ("category", category),
                          ("season", season), ("episode", episode), ("strm_path", strm_path),
@@ -867,6 +1094,58 @@ class MediaModel:
     def delete(id: int):
         with get_db() as conn:
             conn.execute("DELETE FROM media_items WHERE id=?", (id,))
+
+
+class TmdbMetaModel:
+    """TMDB 作品级元数据（总集数/总季数/最新一集），按 tmdb_id 缓存。
+
+    与 media_items 解耦：一部剧不论多少集只存一行，避免写放大；
+    fetched_at 非空即表示「已抓取过」，哪怕 total_episodes 为 NULL（如 movie
+    或未开播剧）也不会被反复重抓。
+    """
+
+    @staticmethod
+    def get(tmdb_id: str) -> Optional[Dict[str, Any]]:
+        if not tmdb_id:
+            return None
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT tmdb_id, total_episodes, total_seasons, last_episode, "
+                "origin_country, fetched_at "
+                "FROM tmdb_meta WHERE tmdb_id=?", (str(tmdb_id),)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def get_multi(tmdb_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+        out: Dict[str, Dict[str, Any]] = {}
+        ids = [str(x) for x in (tmdb_ids or []) if x]
+        if not ids:
+            return out
+        with get_db() as conn:
+            # 分批防止 SQL 过长
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                for row in conn.execute(
+                        f"SELECT tmdb_id, total_episodes, total_seasons, last_episode, "
+                        f"origin_country, fetched_at FROM tmdb_meta WHERE tmdb_id IN ({ph})", chunk):
+                    out[row["tmdb_id"]] = dict(row)
+        return out
+
+    @staticmethod
+    def upsert(tmdb_id: str, total_episodes=None, total_seasons=None,
+               last_episode=None, origin_country=None) -> None:
+        if not tmdb_id:
+            return
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO tmdb_meta (tmdb_id, total_episodes, total_seasons, "
+                "last_episode, origin_country, fetched_at) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP) "
+                "ON CONFLICT(tmdb_id) DO UPDATE SET total_episodes=excluded.total_episodes, "
+                "total_seasons=excluded.total_seasons, last_episode=excluded.last_episode, "
+                "origin_country=excluded.origin_country, "
+                "fetched_at=CURRENT_TIMESTAMP",
+                (str(tmdb_id), total_episodes, total_seasons, last_episode, origin_country))
 
 
 class PlayHistoryModel:
@@ -1158,4 +1437,118 @@ class AiChatPlanModel:
     def clear_session(session_id: str):
         with get_db() as conn:
             conn.execute("DELETE FROM ai_chat_plans WHERE session_id=?", (session_id,))
+
+
+class MagnetFillModel:
+    """磁力补集任务（magnet_fill_tasks）。
+
+    状态机：
+        pending → submitted → downloading → downloaded → dl_guard_ok
+        → audit_passed → strm_ok → completed
+        异常：pre_reject / dl_reject / share_reject / failed / canceled / rolled_back
+    """
+
+    # 可被 monitor 继续推进的活跃状态
+    ACTIVE_STATUSES = ("pending", "submitted", "downloading", "downloaded",
+                       "dl_guard_ok", "audit_passed", "strm_ok")
+    # 终态
+    FINAL_STATUSES = ("completed", "pre_reject", "dl_reject", "share_reject",
+                      "failed", "canceled", "rolled_back")
+
+    _FIELDS = (
+        "work_title", "tmdb_id", "category", "season", "episode", "work_year",
+        "info_hash", "magnet_url", "source_note", "source_plugin",
+        "guard_stage", "guard_json", "status", "fail_reason", "retry_count",
+        "next_retry_at", "cloud_state", "cloud_file_id", "cloud_file_name",
+        "cloud_file_size", "share_link_id", "my_share_code", "my_receive_code",
+        "my_share_link", "audit_status", "strm_path", "source_deleted",
+    )
+
+    @staticmethod
+    def create(**kw) -> Optional[int]:
+        """插入一条任务；唯一键冲突（同磁力同集）返回 None。"""
+        cols = [k for k in MagnetFillModel._FIELDS if k in kw]
+        vals = [kw[k] for k in cols]
+        try:
+            with get_db() as conn:
+                cur = conn.execute(
+                    f"INSERT INTO magnet_fill_tasks ({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' for _ in cols)})", vals)
+                return cur.lastrowid
+        except sqlite3.IntegrityError:
+            return None
+
+    @staticmethod
+    def get(id: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM magnet_fill_tasks WHERE id=?",
+                               (id,)).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def find(info_hash: str, tmdb_id: str, season: int, episode: int) -> Optional[Dict[str, Any]]:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM magnet_fill_tasks WHERE info_hash=? AND "
+                "IFNULL(tmdb_id,'')=? AND IFNULL(season,1)=? AND episode=?",
+                (info_hash, tmdb_id or "", int(season or 1), int(episode))).fetchone()
+            return dict(row) if row else None
+
+    @staticmethod
+    def list(status: Optional[str] = None, limit: int = 200) -> List[Dict[str, Any]]:
+        with get_db() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM magnet_fill_tasks WHERE status=? "
+                    "ORDER BY id DESC LIMIT ?", (status, int(limit))).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM magnet_fill_tasks ORDER BY id DESC LIMIT ?",
+                    (int(limit),)).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def list_active(limit: int = 50) -> List[Dict[str, Any]]:
+        marks = ",".join("?" for _ in MagnetFillModel.ACTIVE_STATUSES)
+        with get_db() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM magnet_fill_tasks WHERE status IN ({marks}) "
+                f"ORDER BY id ASC LIMIT ?",
+                (*MagnetFillModel.ACTIVE_STATUSES, int(limit))).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def update(id: int, **kw):
+        cols = [k for k in MagnetFillModel._FIELDS if k in kw]
+        if not cols:
+            return
+        sets = ", ".join(f"{c}=?" for c in cols)
+        vals = [kw[c] for c in cols] + [id]
+        with get_db() as conn:
+            conn.execute(
+                f"UPDATE magnet_fill_tasks SET {sets}, updated_at=CURRENT_TIMESTAMP "
+                f"WHERE id=?", vals)
+
+    @staticmethod
+    def count_today() -> int:
+        """今天创建的任务数（日配额用，本地时间）。"""
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c FROM magnet_fill_tasks "
+                "WHERE date(created_at)=date('now','localtime')").fetchone()
+            return int(row["c"] if row else 0)
+
+    @staticmethod
+    def count_active() -> int:
+        marks = ",".join("?" for _ in MagnetFillModel.ACTIVE_STATUSES)
+        with get_db() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS c FROM magnet_fill_tasks WHERE status IN ({marks})",
+                MagnetFillModel.ACTIVE_STATUSES).fetchone()
+            return int(row["c"] if row else 0)
+
+    @staticmethod
+    def delete(id: int):
+        with get_db() as conn:
+            conn.execute("DELETE FROM magnet_fill_tasks WHERE id=?", (id,))
 

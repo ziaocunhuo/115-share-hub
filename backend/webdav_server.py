@@ -26,6 +26,21 @@ from fastapi.responses import FileResponse
 
 from database import SettingsModel, MediaModel
 from config import STRM_DIR
+import category_rules
+
+# 中文名 → 分类键（与 category_rules.CATEGORY_LABELS 反向）。顺序即虚拟树展示顺序。
+DAV_CATEGORIES = [
+    ("电影", "movie"),
+    ("剧集", "tv"),
+    ("动漫", "anime"),
+    ("纪录片", "doc"),
+    ("综艺", "variety"),
+    ("动画片", "cartoon"),
+]
+_LABEL_TO_KEY = {label: key for label, key in DAV_CATEGORIES}
+# 分集型分类：在分类下再建一层「剧名 (年份)」目录
+_EPISODE_LABELS = {label for label, key in DAV_CATEGORIES
+                   if category_rules.is_episode_category(key)}
 
 
 def get_dav_credentials() -> Tuple[str, str]:
@@ -85,58 +100,93 @@ def _multistatus(items: List[str]) -> Response:
     return Response(content=body, status_code=207, media_type="application/xml; charset=utf-8")
 
 
-def _virtual_children(sub: str) -> List[Tuple[str, bool, int, Optional[Dict[str, Any]]]]:
-    """列出虚拟树的子项。sub 形如 ''（根）或 '电影' 或 '剧集/剧名 (年份)'。
+def _work_key(it: Dict[str, Any]) -> str:
+    """作品聚合键：优先 tmdb_id，退化 名称+年份。同名不同年不会并到一起。"""
+    tid = (it.get("tmdb_id") or "").strip()
+    if tid:
+        return f"t:{tid}"
+    return f"n:{it.get('name') or ''}|{it.get('year') or 0}"
 
-    返回 [(name, is_dir, size, media_item_or_None), ...]
+
+def _work_dir_name(it: Dict[str, Any]) -> str:
+    """作品目录显示名：`标题 (年份)`；无年份则仅标题。"""
+    name = it.get("name") or ""
+    year = it.get("year")
+    return f"{name} ({year})" if year else name
+
+
+def _virtual_children(sub: str) -> List[Tuple[str, bool, int, Optional[Dict[str, Any]]]]:
+    """列出虚拟树的子项。sub 形如 ''（根）/ '电影' / '剧集/剧名 (年份)'。
+
+    树统一三层：根 → 分类 → 作品(年份) → .strm 文件。
     （调用方已把旧路径前缀 strm/ 归一化掉）
     """
     parts = [p for p in sub.split("/") if p]
     out: List[Tuple[str, bool, int, Optional[Dict[str, Any]]]] = []
 
-    if not parts:  # 根：直接展示所有分类
-        for cat in ("电影", "剧集", "未分类"):
-            out.append((cat, True, 0, None))
+    if not parts:  # 根：所有分类 + 未分类
+        for label, _key in DAV_CATEGORIES:
+            out.append((label, True, 0, None))
+        out.append(("未分类", True, 0, None))
         return out
 
     category = unquote(parts[0])
-    if category not in ("电影", "剧集", "未分类"):
+    if category == "未分类":
+        # 未分类：扫描 STRM 目录（含子目录）里不在库中的 .strm
+        known = set()
+        for it in MediaModel.list_all():
+            p = it.get("strm_path")
+            if p:
+                known.add(str(Path(p)))
+        try:
+            for p in STRM_DIR.rglob("*.strm"):
+                if str(p) not in known:
+                    out.append((p.name, False, p.stat().st_size, None))
+        except OSError:
+            pass
+        out.sort(key=lambda x: x[0])
         return out
 
-    items = MediaModel.list_all()
-    if len(parts) == 1:  # /<分类>/
-        seen_dirs = set()
+    want_key = _LABEL_TO_KEY.get(category)
+    if not want_key:
+        return out  # 未知分类
+
+    items = [it for it in MediaModel.list_all() if (it.get("category") or "") == want_key]
+
+    if len(parts) == 1:  # /<分类>/ → 列作品目录
+        seen = {}
         for it in items:
-            if it.get("category") == ("movie" if category == "电影" else "tv" if category == "剧集" else None):
-                if category == "剧集":
-                    d = f"{it['name']} ({it.get('year') or 'Unknown'})"
-                    seen_dirs.add(d)
-                else:
-                    seen_dirs.add(it["name"])
-        if category == "未分类":
-            # 未分类：扫描 STRM 目录里不在库中的文件
-            try:
-                known = {it.get("strm_path") for it in items}
-                for p in STRM_DIR.glob("*.strm"):
-                    if str(p) not in known:
-                        out.append((p.name, False, p.stat().st_size, None))
-            except OSError:
-                pass
-        else:
-            for d in sorted(seen_dirs):
-                out.append((d, True, 0, None))
+            wk = _work_key(it)
+            if wk not in seen:
+                seen[wk] = it
+        for wk in sorted(seen, key=lambda k: _work_dir_name(seen[k])):
+            out.append((_work_dir_name(seen[wk]), True, 0, None))
         return out
 
-    # /<分类>/<剧名 (年份)/  或 /<分类>/<片名>/
+    # /<分类>/<作品 (年份) {tmdb-xxx}>/ → 列该作品的所有 strm
     if len(parts) == 2:
         title = unquote(parts[1])
-        m = re.match(r"(.*)\s*\((\d{4}|Unknown)\)$", title)
-        base_name = (m.group(1) if m else title).strip()
-        want_cat = "tv" if category == "剧集" else "movie"
+        # 目录名可能是 `标题 (年份) {tmdb-xxx}`：优先抽 tmdb 标记精确反查，
+        # 否则退化按「标题 + 年份」匹配。
+        tm = re.search(r"\{tmdb-(\d+)\}", title)
+        want_tmdb = tm.group(1) if tm else None
+        base = re.sub(r"\s*\{tmdb-[^}]*\}\s*$", "", title).strip()
+        m = re.match(r"(.*?)\s*\((\d{4}|Unknown)\)\s*$", base)
+        base_name = (m.group(1) if m else base).strip()
+        year_want = int(m.group(2)) if (m and m.group(2).isdigit()) else None
         for it in items:
-            if it.get("category") == want_cat and it.get("name") == base_name:
-                name = it.get("strm_name") or (Path(it["strm_path"]).name if it.get("strm_path") else f"{it['name']}.strm")
-                out.append((name, False, it.get("file_size") or 0, it))
+            if want_tmdb:
+                if str(it.get("tmdb_id") or "").strip() != want_tmdb:
+                    continue
+            else:
+                if (it.get("name") or "").strip() != base_name:
+                    continue
+                if year_want is not None and (it.get("year") or 0) != year_want:
+                    continue
+            name = it.get("strm_name") or (
+                Path(it["strm_path"]).name if it.get("strm_path") else f"{it['name']}.strm")
+            out.append((name, False, it.get("file_size") or 0, it))
+        out.sort(key=lambda x: x[0])
         return out
 
     return out
@@ -150,18 +200,25 @@ def _find_strm_file(sub: str) -> Optional[Path]:
     fname = unquote(parts[-1])
     if not fname.lower().endswith(".strm"):
         return None
-    # 未分类：直接是真实文件名
-    if len(parts) == 2 and unquote(parts[0]) == "未分类":
+    # 未分类：直接是真实文件名（递归找）
+    if len(parts) >= 2 and unquote(parts[0]) == "未分类":
+        # 优先精确，再递归兜底
         p = STRM_DIR / fname
-        return p if p.exists() else None
-    # 库内：按 strm_name 反查
+        if p.exists():
+            return p
+        for cand in STRM_DIR.rglob(fname):
+            return cand
+        return None
+    # 库内：按 strm_name 反查（list_all 已无 500 上限）
     for it in MediaModel.list_all():
-        cand = it.get("strm_name") or (Path(it["strm_path"]).name if it.get("strm_path") else "")
+        cand = it.get("strm_name") or (
+            Path(it["strm_path"]).name if it.get("strm_path") else "")
         if cand == fname and it.get("strm_path") and Path(it["strm_path"]).exists():
             return Path(it["strm_path"])
-    # 兜底：全局按文件名找
-    p = STRM_DIR / fname
-    return p if p.exists() else None
+    # 兜底：递归按文件名找
+    for cand in STRM_DIR.rglob(fname):
+        return cand
+    return None
 
 
 async def handle_dav(request: Request, sub_path: str) -> Response:

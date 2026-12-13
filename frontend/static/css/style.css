@@ -490,10 +490,11 @@ body.sidebar-collapsed .app-sidebar .sb-rail .el-icon { transform: rotate(180deg
     cursor: pointer;
     font-size: 13px; color: var(--text-secondary);
 }
-.stats-summary .ss-main { display: flex; align-items: center; gap: 5px; font-weight: 600; color: var(--text); }
+.stats-summary .ss-main { display: flex; align-items: center; gap: 5px; font-weight: 600; color: var(--text); flex: 1; }
 .stats-summary .ss-main .el-icon { color: var(--primary); }
 .stats-summary .ss-main b { color: var(--primary); font-size: 15px; font-variant-numeric: tabular-nums; }
 .stats-summary .ss-sub { flex: 1; text-align: right; }
+.stats-summary .ss-expand { display: flex; align-items: center; gap: 4px; color: var(--primary); flex-shrink: 0; margin-left: auto; }
 .stats-summary .ss-caret { color: var(--text-secondary); display: flex; }
 .stats-collapse-bar {
     display: flex; align-items: center; justify-content: space-between;
@@ -661,6 +662,16 @@ body.sidebar-collapsed .app-sidebar .sb-rail .el-icon { transform: rotate(180deg
     .cat-filter .el-radio-button__inner { padding: 6px 10px 10px; font-size: 12.5px; white-space: nowrap; }
 }
 
+/* 年份下限筛选：跟分类 tab 同行，宽度自适应 */
+.year-filter { width: 110px; margin-left: 10px; }
+.sort-filter { width: 100px; }
+@media (max-width: 768px) {
+    .year-filter { width: 92px; margin-left: 8px; }
+    .year-filter .el-select__wrapper { min-height: 30px; font-size: 12px; }
+    .sort-filter { width: 88px; margin-left: 6px; }
+    .sort-filter .el-select__wrapper { min-height: 30px; font-size: 12px; }
+}
+
 .links-table {
     border-radius: var(--radius-sm); overflow: hidden;
     --el-table-bg-color: transparent;
@@ -795,8 +806,11 @@ body.sidebar-collapsed .app-sidebar .sb-rail .el-icon { transform: rotate(180deg
 
 /* ========== Element Plus common ========== */
 .el-button { border-radius: 8px !important; }
-.el-button--primary { background: var(--primary); border: none; }
-.el-button--primary:hover { background: var(--primary-light); opacity: 1; }
+/* 注意：必须排除 .is-plain —— plain 按钮是「透明底 + 主色文字 + 主色边框」，
+   若这里给它填实心主色背景，文字仍是主色 → 同色看不见（播放器弹窗「外部播放器打开」踩过）。
+   plain 的 hover 态由 Element Plus 自身处理（实心底 + 白字）。 */
+.el-button--primary:not(.is-plain) { background: var(--primary); border: none; }
+.el-button--primary:not(.is-plain):hover { background: var(--primary-light); opacity: 1; }
 .el-tag { border-radius: 6px; }
 
 /* Element Plus 状态色全部去色 → 灰阶，仅靠深浅与文字区分 */
@@ -1078,7 +1092,33 @@ html.dark {
 
 /* 剧集分集网格 */
 .episode-list { margin-top: 18px; }
-.ep-list-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin-bottom: 10px; }
+.ep-list-title { font-size: 13px; font-weight: 600; color: var(--text-secondary); margin-bottom: 10px; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.ep-list-sub { font-size: 11px; font-weight: 400; color: var(--text-tertiary, #999); }
+/* TMDB 搜索绑定弹窗 */
+.tmdb-search-box { margin-bottom: 10px; }
+.tmdb-auto-hint { font-size: 12px; color: var(--text-tertiary, #999); margin-top: 8px; }
+.tmdb-cand-list { max-height: 60vh; overflow-y: auto; }
+.tmdb-empty { text-align: center; color: var(--text-tertiary, #999); padding: 30px 0; font-size: 13px; }
+.tmdb-cand { display: flex; align-items: center; gap: 12px; padding: 10px; border-radius: 8px; margin-bottom: 8px; border: 1px solid var(--border-color, #eee); }
+.tmdb-cand.active { border-color: var(--el-color-primary, #409eff); background: var(--el-color-primary-light-9, #ecf5ff); }
+.tmdb-cand-poster { width: 44px; height: 66px; object-fit: cover; border-radius: 4px; flex-shrink: 0; background: #eee; }
+.tmdb-cand-noposter { display: flex; align-items: center; justify-content: center; font-size: 10px; color: #bbb; }
+.tmdb-cand-info { flex: 1; min-width: 0; }
+.tmdb-cand-name { font-size: 14px; font-weight: 600; color: var(--text-primary); }
+.tmdb-cand-year { color: var(--text-tertiary, #999); font-weight: 400; }
+.tmdb-cand-meta { font-size: 11px; color: var(--text-secondary); margin-top: 2px; }
+.tmdb-cand-orig { font-size: 11px; color: var(--text-tertiary, #999); margin-top: 2px; }
+.tmdb-cand-overview { font-size: 11px; color: var(--text-tertiary, #888); margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+/* 集号格多版本角标 */
+.ep-item { position: relative; }
+.ep-ver-badge { position: absolute; top: 2px; right: 3px; font-size: 9px; color: #fff; background: var(--el-color-primary, #409eff); border-radius: 3px; padding: 0 3px; line-height: 14px; }
+/* 同集多版本选择弹窗 */
+.ver-pick-item { padding: 10px 12px; border: 1px solid var(--border-color, #eee); border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+.ver-pick-item:hover { border-color: var(--el-color-primary, #409eff); background: var(--el-color-primary-light-9, #ecf5ff); }
+.ver-pick-name { font-size: 13px; color: var(--text-primary); word-break: break-all; }
+.ver-pick-meta { font-size: 11px; color: var(--text-secondary); margin-top: 4px; display: flex; gap: 6px; align-items: center; }
+.ver-pick-q { color: #fff; background: #ff9500; border-radius: 3px; padding: 0 5px; font-weight: 600; }
+.ver-pick-dv { color: #fff; background: #7c3aed; border-radius: 3px; padding: 0 5px; }
 .ep-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(76px, 1fr));
@@ -1105,6 +1145,29 @@ html.dark {
 }
 .ep-item .ep-play { font-size: 12px; color: var(--primary); display: flex; }
 .ep-item.noplay .ep-play { display: none; }
+
+/* TMDB 编号徽章 */
+.tmdb-badge {
+    display: inline-block; margin-left: 6px; padding: 1px 7px;
+    font-size: 11px; font-weight: 600; color: var(--text-secondary);
+    background: var(--glass-inner); border: 1px solid var(--border); border-radius: 999px;
+}
+/* 季切换 tab（多季作品） */
+.season-tabs {
+    display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+    overflow-x: auto; padding-bottom: 2px;
+}
+.season-tab {
+    padding: 4px 12px; font-size: 13px; white-space: nowrap; cursor: pointer;
+    color: var(--text-secondary); background: var(--glass-inner);
+    border: 1px solid var(--border); border-radius: 999px; transition: all .15s ease;
+}
+.season-tab:hover { color: var(--text); border-color: var(--primary); }
+.season-tab.active {
+    color: #fff; background: var(--primary); border-color: var(--primary);
+}
+/* 集号格：纯数字更紧凑 */
+.ep-item .ep-no { font-size: 14px; font-weight: 600; color: var(--text); }
 
 /* ========== 侧栏：转存与整理 配置卡 ========== */
 .cfg-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
@@ -1673,4 +1736,38 @@ html.dark {
     .history-del { display: flex; width: 24px; height: 24px; }
     .history-toolbar { gap: 8px; }
     .history-title { font-size: 15px; }
+}
+
+/* ========== 磁力补集 ========== */
+.mf-head { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+.mf-loading { padding: 40px 0; text-align: center; color: var(--text-secondary); font-size: 13px; }
+.mf-missing { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 8px; }
+.mf-chip {
+    font-size: 12px; padding: 2px 10px; border-radius: 999px;
+    background: rgba(6, 182, 212, .12); color: var(--primary); font-weight: 600;
+}
+.mf-warn {
+    margin: 10px 0 0; padding: 8px 10px; border-radius: 6px; font-size: 12px; line-height: 1.6;
+    background: rgba(6, 182, 212, .08); border: 1px solid rgba(6, 182, 212, .25);
+    color: var(--text-secondary);
+}
+.mf-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.mf-quota { font-size: 12px; color: var(--text-secondary); }
+.mf-rejected { margin-top: 12px; }
+.mf-rej-title { font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+.mf-rej-row {
+    display: flex; gap: 8px; font-size: 12px; line-height: 1.6;
+    color: var(--text-secondary); padding: 4px 0; border-top: 1px dashed var(--border);
+    word-break: break-word;
+}
+.mf-rej-row b { color: var(--primary); flex: none; }
+.mf-task-list { margin-top: 10px; max-height: 260px; overflow: auto; }
+.mf-task-row {
+    display: flex; align-items: center; gap: 8px; font-size: 12px;
+    padding: 6px 0; border-top: 1px solid var(--border); min-width: 0;
+}
+.mf-task-title { flex: 0 1 auto; max-width: 42%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mf-task-reason {
+    flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    color: var(--text-secondary);
 }

@@ -12,5 +12,23 @@ probe_cookie.txt
 qr_resp.json
 login_qrcode.png
 *.log
+*.log.err
 .env
 *.lnk
+
+# 一次性运维脚本与审计产物不进镜像（保持镜像干净，运维在宿主机/源码仓库执行）
+backend/_*.py
+backend/_*.cmd
+backend/_*.txt
+backend/_code_backup_*/
+cloud_*.json
+strm_*.json
+strm_*.jsonl
+strm_*.py
+tv_*.json
+tv_*.jsonl
+tv_*.py
+*_audit*.json*
+*_preview*.json
+*_diff*.json
+bigpan_smoke.py

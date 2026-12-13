@@ -396,6 +396,10 @@ def resolve_play_url(client, link_id: int, file_name: Optional[str] = None,
     receive_code = link.get("my_receive_code") or ""
     src_code = link.get("share_code")
     src_rc = link.get("receive_code") or ""
+    # 不转存（linked）行：来源分享里目标文件的精确 fid，存于 source_file_id。
+    # 有了它通道②可直接取链，跳过对大分享的递归翻页定位——既秒级命中，
+    # 又避免 115 某些分享 count 不准导致的"只扫第一页→漏集→fallback 播第1集"。
+    src_fid = (link.get("source_file_id") or "").strip()
 
     def _try_share():
         """① 自己的永久分享直取。saved_file_id 就是该文件在自己网盘里的 fid，
@@ -406,8 +410,10 @@ def resolve_play_url(client, link_id: int, file_name: Optional[str] = None,
 
     def _try_source_share():
         """② 原始来源分享直取。来源分享里的文件名是原始命名（'狂飙.S01E13.mp4'），
-        与本地整理名不一致，所以用宽松匹配（集号 / 去噪标题）。"""
-        url = _share_direct_url(client, src_code, src_rc, target_name, loose=True)
+        与本地整理名不一致，所以用宽松匹配（集号 / 去噪标题）。
+        若存了 source_file_id（不转存导入行），直接当 fid 取链，跳过递归定位。"""
+        url = _share_direct_url(client, src_code, src_rc, target_name,
+                                loose=True, direct_fid=src_fid or "")
         return {"url": url, "via": "source_share"}
 
     def _try_rebuild_share():

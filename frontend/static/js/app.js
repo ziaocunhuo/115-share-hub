@@ -11,7 +11,7 @@ const { createApp, ref, reactive, onMounted, computed, watch, nextTick } = Vue;
 const { ElMessage, ElMessageBox } = ElementPlus;
 
 const FOLD_KEY = '115hub_fold';
-const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCenter: false, aiRenameBox: false, playSource: false, qqCfg: false, login: false, linkList: true, libOrg: false, cleanup: false, transCfg: false, pansouCfg: false, diskClean: false };
+const foldDef = { quick: true, recent: false, strmMode: false, strmList: false, davSrv: true, davConn: false, aiCenter: false, aiRenameBox: false, playSource: false, qqCfg: false, login: false, linkList: true, libOrg: false, cleanup: false, transCfg: false, pansouCfg: false, magnetFillCfg: false, diskClean: false };
 // 侧栏分组：同类型的卡收进一个折叠组（组级折叠），组内卡片仍各自折叠
 const GROUP_KEY = '115hub_groups';
 const groupDef = { acct: true, ingest: true, play: false, ai: false, monitor: false, storage: false, data: false };
@@ -19,9 +19,12 @@ const groupDef = { acct: true, ingest: true, play: false, ai: false, monitor: fa
 const app = createApp({
     setup() {
         // ---------- 基础 ----------
-        const activeTab = ref('media');
+        const VALID_TABS = new Set(['media', 'dashboard', 'chat', 'calendar', 'history']);
+        const _savedTab = localStorage.getItem('115hub_tab');
+        const activeTab = ref(VALID_TABS.has(_savedTab) ? _savedTab : 'media');
         const goTab = (name) => {
             activeTab.value = name;
+            localStorage.setItem('115hub_tab', name);
             drawerVisible.value = false;   // 移动抽屉打开时切页，顺手收起
             window.scrollTo({ top: 0, behavior: 'smooth' });
             // 聊天视图：进入时刷新，QQ 侧消息并入同一会话后可及时看到
@@ -234,6 +237,21 @@ const app = createApp({
         const dramaNewTotal = ref(null);
         const dramaNotify = ref(true);
 
+        // ---------- 磁力补集 ----------
+        const magnetFillCfg = reactive({
+            enabled: false, write_enabled: false, delete_after_share: true,
+            daily_quota: 3, allow_pack: false, cid: '', extra_blacklist: [],
+        });
+        const magnetFillBlacklistText = ref('');
+        const magnetFillQuota = reactive({ daily_quota: 3, used_today: 0, left: 3, active: 0 });
+        const magnetTasks = ref([]);
+        const magnetPreview = reactive({
+            visible: false, busy: false, submitting: false,
+            title: '', episodesText: '',
+            missing: [], candidates: [], rejected: {}, message: '',
+            selected: [], tmdb_id: '', season: 1,
+        });
+
         // ---------- 链接列表 ----------
         const links = ref([]);
         const totalLinks = ref(0);
@@ -254,8 +272,29 @@ const app = createApp({
         const mediaItems = ref([]);
         const mediaCategory = ref('');
         const mediaKeyword = ref('');
-        // 六分类：电影 / 电视剧 / 综艺 / 动漫 / 动画片（儿童）/ 纪录片
-        const CAT_LABELS = { movie: '电影', tv: '电视剧', variety: '综艺', anime: '动漫', cartoon: '动画片', doc: '纪录片' };
+        // 年份筛选：海报墙只看某年后的作品（0=不限）。客户端过滤 groupedMedia，
+        // 不重新请求、不删数据，随时可切回全部。
+        const mediaMinYear = ref(0);
+        const YEAR_OPTIONS = [
+            { v: 0, l: '全部年份' },
+            { v: 2020, l: '2020 后' },
+            { v: 2015, l: '2015 后' },
+            { v: 2010, l: '2010 后' },
+            { v: 2005, l: '2005 后' },
+            { v: 2000, l: '2000 后' },
+        ];
+        // 海报墙排序（后端算，切换带 sort 参数重新拉取）
+        const MEDIA_SORT_KEY = '115hub_media_sort';
+        const mediaSort = ref(localStorage.getItem(MEDIA_SORT_KEY) || 'name');
+        watch(mediaSort, (v) => localStorage.setItem(MEDIA_SORT_KEY, v));
+        const SORT_OPTIONS = [
+            { v: 'name', l: '按名称' },
+            { v: 'rating', l: '评分最高' },
+            { v: 'newest', l: '最新入库' },
+            { v: 'hottest', l: '最热' },
+        ];
+        // 六分类：电影 / 剧集 / 综艺 / 动漫 / 动画片（儿童）/ 纪录片
+        const CAT_LABELS = { movie: '电影', tv: '剧集', variety: '综艺', anime: '动漫', cartoon: '动画片', doc: '纪录片' };
         const CAT_ORDER = ['movie', 'tv', 'variety', 'anime', 'cartoon', 'doc'];
         // 分集型分类（有集号按集聚合/命名）：电视剧/综艺/动漫/动画片/纪录片
         const EPISODE_CATS = ['tv', 'variety', 'anime', 'cartoon', 'doc'];
@@ -265,9 +304,12 @@ const app = createApp({
         // 集数口径：分类 is 作品数，这里单独存「实际集数」，给电视剧 tab 显示「12 集」
         const mediaEpisodes = reactive({ movie: 0, tv: 0, variety: 0, anime: 0, cartoon: 0, doc: 0, all: 0 });
         const mediaTotal = ref(0);
-        const statsCollapsed = ref(window.innerWidth < 768);  // 移动端统计卡默认收起，给海报墙让位
+        const statsCollapsed = ref(true);  // 统计卡默认收起（移动端只显示一行摘要，点「展开」才看完整）
         const mediaDialogVisible = ref(false);
         const selectedMedia = ref(null);
+
+        // 兜底：历史数据可能残留 provider 字段，模板里 v-if 守卫调用此函数，保留避免白屏
+        const providerLabel = (p) => (p || '').toString().toUpperCase();
 
         // ---------- 播放历史 ----------
         const historyList = ref([]);
@@ -329,7 +371,10 @@ const app = createApp({
                     : ((h.episode_rows && h.episode_rows[0]) ? h.episode_rows[0].media_id : h.media_id);
                 // 历史里记录的最近播放集若已在库中，优先用它高亮
                 const recent = eps.find(e => e.id === recentId) ? recentId : null;
-                if (isTv) decorateEpisodes(eps);
+                if (isTv) {
+                    decorateEpisodes(eps);
+                    detailCurSeason.value = applySeasonKeys(eps);
+                }
                 selectedMedia.value = Object.assign({}, rep, {
                     __episodes: eps.length > 1 ? eps : null,
                     __episodeCount: eps.length,
@@ -445,8 +490,8 @@ const app = createApp({
         const libDryRun = ref(false);
         const libDeleteAfter = ref(false);
         const libDirTemplate = ref('{title} ({year}) {tmdb-id}');
-        const libEpisodeTemplate = ref('{title} S{sxx}E{exx}【{quality}】');
-        const libMovieTemplate = ref('{title} ({year})【{quality}】');
+        const libEpisodeTemplate = ref('{title} {season_label}第{episode}集 {quality} {codec} {audio}');
+        const libMovieTemplate = ref('{title} ({year}) {quality} {codec} {audio}');
         const libResult = ref(null);
         const libCfgDirty = ref(false);
 
@@ -460,8 +505,8 @@ const app = createApp({
                     libDryRun.value = d.dry_run !== undefined ? !!d.dry_run : false;
                     libDeleteAfter.value = !!d.delete_after;
                     libDirTemplate.value = d.dir_template || '{title} ({year}) {tmdb-id}';
-                    libEpisodeTemplate.value = d.episode_template || '{title} S{sxx}E{exx}【{quality}】';
-                    libMovieTemplate.value = d.movie_template || '{title} ({year})【{quality}】';
+                    libEpisodeTemplate.value = d.episode_template || '{title} {season_label}第{episode}集 {quality} {codec} {audio}';
+                    libMovieTemplate.value = d.movie_template || '{title} ({year}) {quality} {codec} {audio}';
                 }
             } catch (e) { /* ignore */ }
         };
@@ -1331,6 +1376,181 @@ const app = createApp({
             } catch (e) { ElMessage.error('保存失败: ' + e.message); }
         };
 
+        // ---------- 磁力补集 ----------
+        const loadMagnetFillCfg = async () => {
+            try {
+                const r = await (await fetch('/api/magnet-fill/config')).json();
+                if (r.success && r.data) {
+                    Object.assign(magnetFillCfg, r.data.config || {});
+                    magnetFillBlacklistText.value = (magnetFillCfg.extra_blacklist || []).join(',');
+                    Object.assign(magnetFillQuota, r.data.quota || {});
+                }
+            } catch (e) { console.error('加载磁力补集配置失败:', e); }
+        };
+
+        const saveMagnetFillCfg = async () => {
+            try {
+                const body = {
+                    enabled: !!magnetFillCfg.enabled,
+                    write_enabled: !!magnetFillCfg.write_enabled,
+                    delete_after_share: !!magnetFillCfg.delete_after_share,
+                    allow_pack: !!magnetFillCfg.allow_pack,
+                    daily_quota: Number(magnetFillCfg.daily_quota) || 0,
+                    extra_blacklist: (magnetFillBlacklistText.value || '')
+                        .split(',').map(x => x.trim()).filter(Boolean),
+                };
+                const r = await (await fetch('/api/magnet-fill/config', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                })).json();
+                if (r.success && r.data) {
+                    Object.assign(magnetFillCfg, r.data.config || {});
+                    Object.assign(magnetFillQuota, r.data.quota || {});
+                    ElMessage.success('磁力补集配置已保存');
+                } else ElMessage.error(r.detail || '保存失败');
+            } catch (e) { ElMessage.error('保存失败: ' + e.message); }
+        };
+
+        const parseEpisodesText = (txt) => (txt || '')
+            .split(/[,，\s]+/).map(x => parseInt(x, 10)).filter(x => x > 0);
+
+        const openMagnetPreview = async (title) => {
+            magnetPreview.visible = true;
+            magnetPreview.candidates = [];
+            magnetPreview.missing = [];
+            magnetPreview.rejected = {};
+            magnetPreview.selected = [];
+            magnetPreview.message = '';
+            if (title) magnetPreview.title = title;
+            if (!magnetPreview.title) {
+                // 默认带第一个追剧作品名
+                const d = (dramaList.value || [])[0];
+                if (d) magnetPreview.title = d.title;
+            }
+            if (magnetPreview.title) await runMagnetPreview();
+        };
+
+        const runMagnetPreview = async () => {
+            const title = (magnetPreview.title || '').trim();
+            if (!title) { ElMessage.warning('请先输入作品名'); return; }
+            try {
+                magnetPreview.busy = true;
+                magnetPreview.selected = [];
+                const body = { title, season: Number(dramaNewSeason.value) || 1 };
+                const eps = parseEpisodesText(magnetPreview.episodesText);
+                if (eps.length) body.episodes = eps;
+                const r = await (await fetch('/api/magnet-fill/preview', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                })).json();
+                if (!r.success) { ElMessage.error(r.detail || '预演失败'); return; }
+                const d = r.data || {};
+                magnetPreview.missing = d.missing || [];
+                magnetPreview.candidates = d.candidates || [];
+                magnetPreview.rejected = d.rejected_samples || {};
+                magnetPreview.message = d.message || '';
+                magnetPreview.tmdb_id = d.tmdb_id || '';
+                magnetPreview.season = d.season || 1;
+                if (!d.candidates || !d.candidates.length) {
+                    ElMessage.warning(d.message || '没有通过内容校验的候选磁力');
+                }
+            } catch (e) { ElMessage.error('预演失败: ' + e.message); }
+            finally { magnetPreview.busy = false; }
+        };
+
+        const onMagnetSelect = (rows) => { magnetPreview.selected = rows || []; };
+
+        const runMagnetFill = async () => {
+            const items = magnetPreview.selected || [];
+            if (!items.length) { ElMessage.warning('请先勾选候选'); return; }
+            try {
+                await ElMessageBox.confirm(
+                    `将真实创建 115 云下载任务（${items.length} 条），占用网盘空间与离线配额。` +
+                    '下载后必须过内容校验与审核才会建永久分享，失败会自动删文件。确认提交？',
+                    '确认提交磁力补集', {
+                        confirmButtonText: '确认提交', cancelButtonText: '取消', type: 'warning',
+                    });
+            } catch (e) { return; }
+            try {
+                magnetPreview.submitting = true;
+                const body = {
+                    title: magnetPreview.title,
+                    tmdb_id: magnetPreview.tmdb_id || null,
+                    season: magnetPreview.season || 1,
+                    items: items.map(c => ({
+                        info_hash: c.info_hash, episode: c.episode,
+                        magnet: c.magnet, note: c.note, source: c.source, gate: c.gate,
+                    })),
+                    confirm: true,
+                };
+                const r = await (await fetch('/api/magnet-fill/run', {
+                    method: 'POST', headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                })).json();
+                if (!r.success) { ElMessage.error(r.detail || '提交失败'); return; }
+                const d = r.data || {};
+                Object.assign(magnetFillQuota, d.quota || {});
+                if (d.created) ElMessage.success(`已创建 ${d.created} 个任务`);
+                else ElMessage.warning(`未创建任务（跳过 ${d.skipped || 0}，拒绝 ${d.rejected || 0}）`);
+                magnetPreview.visible = false;
+                await loadMagnetTasks();
+            } catch (e) { ElMessage.error('提交失败: ' + e.message); }
+            finally { magnetPreview.submitting = false; }
+        };
+
+        const loadMagnetTasks = async () => {
+            try {
+                const r = await (await fetch('/api/magnet-fill/tasks')).json();
+                if (r.success && r.data) {
+                    magnetTasks.value = r.data.tasks || [];
+                    Object.assign(magnetFillQuota, r.data.quota || {});
+                }
+            } catch (e) { console.error('加载磁力补集任务失败:', e); }
+        };
+
+        const magnetTaskText = (s) => ({
+            pending: '待提交', submitted: '已提交', downloading: '下载中',
+            downloaded: '已下载', dl_guard_ok: '校验通过', sharing: '分享审核中',
+            audit_passed: '审核通过', strm_ok: 'STRM 已生成', completed: '完成',
+            failed: '失败', pre_reject: '预审拒绝', dl_reject: '文件拒绝',
+            share_reject: '分享拒绝', canceled: '已取消', rolled_back: '已回滚',
+        }[s] || s || '-');
+
+        const magnetTaskTag = (s) => ({
+            completed: 'success', audit_passed: 'success', strm_ok: 'success',
+            dl_guard_ok: 'success', sharing: 'warning', downloading: 'warning',
+            pending: 'info', submitted: 'info', downloaded: 'info',
+            failed: 'danger', pre_reject: 'danger', dl_reject: 'danger',
+            share_reject: 'danger', canceled: 'info', rolled_back: 'warning',
+        }[s] || 'info');
+
+        const magnetTaskRetryable = (s) => ['failed', 'pre_reject', 'dl_reject',
+            'share_reject', 'canceled', 'rolled_back'].includes(s);
+        const magnetTaskFinal = (s) => ['completed', 'pre_reject', 'dl_reject',
+            'share_reject', 'failed', 'canceled', 'rolled_back'].includes(s);
+
+        const retryMagnetTask = async (t) => {
+            try {
+                const r = await (await fetch(`/api/magnet-fill/tasks/${t.id}/retry`, {
+                    method: 'POST' })).json();
+                if (r.success) { ElMessage.success('已放回待提交'); await loadMagnetTasks(); }
+                else ElMessage.error(r.detail || '重试失败');
+            } catch (e) { ElMessage.error('重试失败: ' + e.message); }
+        };
+
+        const cancelMagnetTask = async (t) => {
+            try {
+                await ElMessageBox.confirm('取消后不再推进该任务；115 上已下载的文件不会被删除。',
+                    '取消磁力补集任务', { confirmButtonText: '取消任务', cancelButtonText: '不取消', type: 'warning' });
+            } catch (e) { return; }
+            try {
+                const r = await (await fetch(`/api/magnet-fill/tasks/${t.id}/cancel`, {
+                    method: 'POST' })).json();
+                if (r.success) { ElMessage.success('已取消'); await loadMagnetTasks(); }
+                else ElMessage.error(r.detail || '取消失败');
+            } catch (e) { ElMessage.error('取消失败: ' + e.message); }
+        };
+
         const addDrama = async () => {
             const title = (dramaNewTitle.value || '').trim();
             if (!title) { ElMessage.warning('请先输入作品名'); return; }
@@ -1493,31 +1713,42 @@ const app = createApp({
         };
 
         const loadMedia = async () => {
-            try {
-                loading.value = true;
-                const params = new URLSearchParams();
-                if (mediaCategory.value) params.append('category', mediaCategory.value);
-                if (mediaKeyword.value) params.append('keyword', mediaKeyword.value);
-                // 取全量：后端默认 limit=500 按行截断，1008 行只覆盖 25 部作品。
-                // gzip 后全量约 30KB，比漏掉作品划算。
-                params.append('limit', 100000);
-                const r = await (await fetch(`/api/media/list?${params}`)).json();
-                if (r.success) {
-                    mediaItems.value = r.data.items;
-                    const c = r.data.counts || {};
-                    for (const k of CAT_ORDER) mediaCounts[k] = c[k] || 0;
-                    mediaCounts.all = c.all || r.data.total || 0;
-                    const ep = r.data.episodes || {};
-                    for (const k of CAT_ORDER) mediaEpisodes[k] = ep[k] || 0;
-                    mediaEpisodes.all = ep.all || 0;
-                    mediaTotal.value = r.data.total;
-                    // 有关键词但 0 条 → 拉相近作品推荐（防错字/顺序错）
-                    const kw = (mediaKeyword.value || '').trim();
-                    if (kw && !(r.data.items || []).length) loadSuggest(kw);
-                    else mediaSuggest.value = [];
-                }
-            } catch (e) { console.error(e); }
-            finally { loading.value = false; }
+            // 后台批量补海报等写库期间，偶发 "database is locked"。
+            // 原实现 catch 后直接放弃 → mediaItems 留空 → 用户看到「媒体库还是空的」
+            // 且不刷新就一直空。这里失败自动重试，避免空库假象。
+            for (let attempt = 0; attempt < 3; attempt++) {
+                try {
+                    loading.value = true;
+                    const params = new URLSearchParams();
+                    if (mediaCategory.value) params.append('category', mediaCategory.value);
+                    if (mediaKeyword.value) params.append('keyword', mediaKeyword.value);
+                    if (mediaSort.value) params.append('sort', mediaSort.value);
+                    // 海报墙只需要每部作品的代表行（5700 条，gzip ~300KB），
+                    // 不再拉全量 4 万行（62MB）。详情分集通过 /api/media/work 懒取。
+                    params.append('limit', 100000);
+                    const r = await (await fetch(`/api/media/works?${params}`)).json();
+                    if (r.success) {
+                        mediaItems.value = r.data.items;
+                        const c = r.data.counts || {};
+                        for (const k of CAT_ORDER) mediaCounts[k] = c[k] || 0;
+                        mediaCounts.all = c.all || r.data.total || 0;
+                        const ep = r.data.episodes || {};
+                        for (const k of CAT_ORDER) mediaEpisodes[k] = ep[k] || 0;
+                        mediaEpisodes.all = ep.all || 0;
+                        mediaTotal.value = r.data.total;
+                        // 有关键词但 0 条 → 拉相近作品推荐（防错字/顺序错）
+                        const kw = (mediaKeyword.value || '').trim();
+                        if (kw && !(r.data.items || []).length) loadSuggest(kw);
+                        else mediaSuggest.value = [];
+                        loading.value = false;
+                        return;
+                    }
+                    throw new Error('success=false');
+                } catch (e) {
+                    console.error('loadMedia attempt', attempt + 1, e);
+                    if (attempt < 2) await new Promise(f => setTimeout(f, 800));
+                } finally { loading.value = false; }
+            }
         };
 
         // 媒体聚合：tv 按 tmdb_id（缺省剧名）聚成一组（分集）；movie 按 tmdb_id（缺省剧名+年份）聚成一组（多源去重）
@@ -1527,35 +1758,38 @@ const app = createApp({
             return score(b) > score(a) ? b : a;
         };
         const groupedMedia = computed(() => {
+            // mediaItems 现在是代表行（每部作品一条，已带 work_key），直接构造分组。
+            // 分集/多源在用户点开详情时懒取（/api/media/work），缓存回 g.__episodes。
             const groups = [];
             const map = new Map();
             for (const m of mediaItems.value || []) {
-                // 分集型分类（电视剧/综艺/动漫/动画片/纪录片）按集聚合；电影按多源聚合
                 const isTv = isEpisodeCat(m.category);
-                const gkey = (isTv ? 'ep-' : 'mv-') + (m.tmdb_id || ('name:' + (m.name || '') + (m.year ? '|' + m.year : '')));
+                const gkey = m.work_key || (isTv ? 'ep-' : 'mv-') + (m.tmdb_id || ('name:' + (m.name || '') + (m.year ? '|' + m.year : '')));
                 let g = map.get(gkey);
                 if (!g) {
-                    g = { key: gkey, isTv, representative: m, episodes: [] };
+                    g = { key: gkey, isTv, representative: m, episodeCount: Number(m._episode_count) || 1, __episodes: null };
                     map.set(gkey, g);
                     groups.push(g);
-                }
-                g.episodes.push(m);
-                g.representative = pickBest(g.representative, m);
-            }
-            for (const g of groups) {
-                if (g.isTv) {
-                    g.episodes.sort((a, b) => (a.season || 1) - (b.season || 1) || (a.episode || 0) - (b.episode || 0));
-                    if (!g.representative.poster_url) {
-                        const w = g.episodes.find(e => e.poster_url);
-                        if (w) g.representative = w;
-                    }
                 } else {
-                    // 电影多源按 id 倒序（最新在前）
-                    g.episodes.sort((a, b) => (b.id || 0) - (a.id || 0));
+                    // 同 work_key 理论唯一，兜底合并
+                    g.representative = pickBest(g.representative, m);
                 }
             }
             return groups;
         });
+
+        // 海报墙展示用：在 groupedMedia 基础上按年份下限过滤。
+        // 无年份（year 缺失）的作品保留，避免因为缺元数据被误隐藏。
+        const filteredMedia = computed(() => {
+            const min = Number(mediaMinYear.value) || 0;
+            if (!min) return groupedMedia.value;
+            return groupedMedia.value.filter(g => {
+                const y = Number(g.representative.year) || 0;
+                return !y || y >= min;
+            });
+        });
+        // 出品地区展示：取代表行的 origin_country（tmdb_meta 回填），缺省显示「—」
+        const regionLabel = (m) => (m && (m.origin_country || '').trim()) || '—';
 
         // 分集格标签：多季作品带 S 前缀（否则跨季同集号会重复显示成多个 E01）；
         // 特辑（无集号）显示 SP；同季同集多版本追加 #n 区分。
@@ -1601,20 +1835,160 @@ const app = createApp({
             return t;
         };
 
-        const showMediaGroup = (g) => {
-            const m = g.representative;
-            if (g.episodes && g.episodes.length > 1) {
-                if (g.isTv) decorateEpisodes(g.episodes);
-                selectedMedia.value = Object.assign({}, m, {
-                    __episodes: g.episodes,
-                    __episodeCount: g.episodes.length,
-                    __isTv: g.isTv,
-                });
-            } else {
-                selectedMedia.value = m;
+        // 给每集打展示季 key：tgto123 单季番用 S00 编号；若作品同时有正季，
+        // 则 S0/NULL 是真特典 → 归到 0（「特别篇」tab）；若作品只有 S0 没有正季，
+        // S0 其实就是第一季 → 统一归到 1。返回默认应选中的季号。
+        const applySeasonKeys = (eps) => {
+            const hasPos = eps.some(e => Number(e.season) > 0);
+            for (const e of eps) {
+                e.__seasonKey = hasPos ? (Number(e.season) > 0 ? Number(e.season) : 0) : 1;
             }
-            mediaDialogVisible.value = true;
+            const keys = new Set(eps.map(e => e.__seasonKey));
+            const pos = [...keys].filter(x => x > 0);
+            return pos.length ? Math.min(...pos) : Math.min(...keys);
         };
+        let detailReqSeq = 0;   // 连点多部剧时防旧请求覆盖新选中
+        const showMediaGroup = async (g) => {
+            const m = g.representative;
+            // 只有一集/一源：代表行足够，直接开详情（不发请求）
+            if ((g.episodeCount || 1) <= 1 && !g.__episodes) {
+                selectedMedia.value = Object.assign({}, m, { __isTv: g.isTv });
+                mediaDialogVisible.value = true;
+                ensureTmdbMeta(selectedMedia.value);
+                return;
+            }
+            // 已有完整分集缓存 → 直接用
+            if (g.__episodes && g.__episodes.length) {
+                const eps = g.__episodes;
+                if (g.isTv) decorateEpisodes(eps);
+                const cur = applySeasonKeys(eps);
+                selectedMedia.value = Object.assign({}, m, {
+                    __episodes: eps, __episodeCount: eps.length, __isTv: g.isTv,
+                });
+                detailCurSeason.value = cur;
+                mediaDialogVisible.value = true;
+                ensureTmdbMeta(selectedMedia.value);
+                return;
+            }
+            // 懒取该作品全部行（分集/多源）
+            const token = ++detailReqSeq;
+            const prev = selectedMedia.value;
+            selectedMedia.value = Object.assign({}, m, { __isTv: g.isTv, __loading: true });
+            mediaDialogVisible.value = true;
+            try {
+                const r = await (await fetch(`/api/media/work?work_key=${encodeURIComponent(g.key)}`)).json();
+                if (token !== detailReqSeq) return;   // 用户已点别的，丢弃
+                const eps = (r && r.success && r.data && r.data.items) || [];
+                if (!eps.length) { selectedMedia.value = Object.assign({}, m, { __isTv: g.isTv }); ensureTmdbMeta(selectedMedia.value); return; }
+                g.__episodes = eps;
+                if (g.isTv) decorateEpisodes(eps);
+                const cur = applySeasonKeys(eps);
+                selectedMedia.value = Object.assign({}, m, {
+                    __episodes: eps, __episodeCount: eps.length, __isTv: g.isTv,
+                });
+                detailCurSeason.value = cur;
+                ensureTmdbMeta(selectedMedia.value);
+            } catch (e) {
+                if (token === detailReqSeq) {
+                    selectedMedia.value = Object.assign({}, m, { __isTv: g.isTv });
+                    ensureTmdbMeta(selectedMedia.value);
+                }
+            }
+        };
+
+        // 详情页季/集切换：detailSeasons = 当前作品去重后的季号升序（特别篇 key=0 排最后）；
+        // detailCurrentEps = 当前选中季的集号升序（无集号的 SP 类不计入，另列）。
+        const detailCurSeason = ref(1);
+        // 打开详情后，若该作品还没 TMDB 总集数，静默拉一次（不阻塞弹窗），
+        // 拿到后回填 selectedMedia 与 mediaItems（同 tmdb_id 的行），下次打开零请求。
+        const ensureTmdbMeta = async (sd) => {
+            if (!sd || !sd.__isTv) return;
+            if (sd.total_episodes != null) return;       // 已缓存
+            const tid = (sd.tmdb_id || '').toString().trim();
+            const mid = sd.id;
+            if (!tid || !mid) return;
+            try {
+                const r = await (await fetch(`/api/media/${mid}/tmdb-meta`)).json();
+                if (r.success && r.data) {
+                    const patch = {
+                        total_episodes: r.data.total_episodes,
+                        total_seasons: r.data.total_seasons,
+                        last_episode: r.data.last_episode,
+                    };
+                    // 回填 mediaItems 里同作品（同 tmdb_id）的所有行，使 groupedMedia 下次命中
+                    for (const it of mediaItems.value) {
+                        if ((it.tmdb_id || '').toString().trim() === tid) {
+                            Object.assign(it, patch);
+                        }
+                    }
+                    // 同步更新当前弹窗对象（selectedMedia 可能是 episodes 里某行的拷贝）
+                    if (selectedMedia.value &&
+                        (selectedMedia.value.tmdb_id || '').toString().trim() === tid) {
+                        Object.assign(selectedMedia.value, patch);
+                    }
+                }
+            } catch (e) { /* 静默，不影响播放 */ }
+        };
+        const detailHasTotal = computed(() => {
+            const sd = selectedMedia.value;
+            return !!(sd && sd.__isTv && sd.total_episodes != null);
+        });
+        const seasonKeyOf = (e) => {
+            if (e.__seasonKey != null) return e.__seasonKey;
+            return Number(e.season) > 0 ? Number(e.season) : 0;
+        };
+        const detailSeasons = computed(() => {
+            const eps = (selectedMedia.value && selectedMedia.value.__episodes) || [];
+            if (!selectedMedia.value || !selectedMedia.value.__isTv) return [];
+            const keys = [...new Set(eps.map(seasonKeyOf))];
+            const pos = keys.filter(x => x > 0).sort((a, b) => a - b);
+            return keys.includes(0) ? [...pos, 0] : pos;
+        });
+        const detailCurrentEps = computed(() => {
+            const sd = selectedMedia.value;
+            if (!sd || !sd.__isTv || !sd.__episodes) return [];
+            const eps = sd.__episodes.filter(e => seasonKeyOf(e) === detailCurSeason.value);
+            // 按集号去重：同集多版本（4K/1080p/不同字幕组）只显示一个格子，
+            // 把所有版本挂到代表行的 __versions 上，点击时让用户选。
+            // 无集号的 SP/特典（episode 为 0/空）不合并——它们本就是不同条目。
+            const groups = new Map();
+            const spList = [];
+            for (const e of eps) {
+                const epno = Number(e.episode) || 0;
+                if (!epno) { spList.push(e); continue; }
+                const key = epno;
+                let g = groups.get(key);
+                if (!g) { g = []; groups.set(key, g); }
+                g.push(e);
+            }
+            const out = [];
+            const epKeys = [...groups.keys()].sort((a, b) => a - b);
+            for (const k of epKeys) {
+                const vers = groups.get(k);
+                // 代表行：优先非 DV、有播放源、id 较大（较新）
+                let rep = vers[0];
+                for (const v of vers) {
+                    const sr = (x) => (x.source_link_id ? 2 : 0) + (!isDvMedia(x) ? 1 : 0) + (x.id || 0) * 0.0001;
+                    if (sr(v) > sr(rep)) rep = v;
+                }
+                rep.__versions = vers;
+                out.push(rep);
+            }
+            // SP 排在正集后面
+            return [...out, ...spList];
+        });
+        // 整部作品去重后的已收集数（不含重复版本）
+        const detailOwnedCount = computed(() => {
+            const sd = selectedMedia.value;
+            if (!sd || !sd.__isTv || !sd.__episodes) return 0;
+            const seen = new Set();
+            for (const e of sd.__episodes) {
+                const epno = Number(e.episode) || 0;
+                if (!epno) continue;  // SP 不计入集数
+                seen.add(seasonKeyOf(e) + '-' + epno);
+            }
+            return seen.size;
+        });
 
         const scanMedia = async () => {
             try {
@@ -1633,6 +2007,14 @@ const app = createApp({
         // 杜比视界（DV）片源：Chrome/Edge 不支持 DV Profile 5 的 IPT 色彩空间，
         // 浏览器里会偏紫绿。播放时优先自动切到同集非 DV 版本。
         const DV_PAT = /\bDV\b|DoVi|Dolby\s*Vision/i;
+        // 浏览器解不了的音轨：DTS 全家桶 / TrueHD（含 TrueHD Atmos）。
+        // 注意：单独 Atmos 多为 DD+/E-AC3，浏览器能播，不警告。
+        const LOSSLESS_AUDIO_PAT = /\bDTS(?:-HD)?(?:\.?\s*MA)?\b|TrueHD/i;
+        const isLosslessAudio = (m) => {
+            if (!m) return false;
+            const s = (m.source_name || '') + ' ' + (m.strm_name || '') + ' ' + (m.original_name || '');
+            return LOSSLESS_AUDIO_PAT.test(s);
+        };
         const isDvMedia = (m) => {
             if (!m) return false;
             const q = m.quality || '';
@@ -1658,11 +2040,12 @@ const app = createApp({
             return cands[0];
         };
 
-        const playMedia = (m) => {
-            if (!m.source_link_id) { ElMessage.warning('该条目没有关联的播放源'); return; }
-            let target = m;
-            if (isDvMedia(m)) {
-                const alt = findNonDvAlternative(m);
+        // 同集多版本选择弹窗（凡人修仙传这类 4K/1080p 多版本并存的情况）
+        const versionPicker = reactive({ visible: false, versions: [], epLabel: '' });
+        const doPlay = (target) => {
+            if (!target.source_link_id) { ElMessage.warning('该条目没有关联的播放源'); return; }
+            if (isDvMedia(target)) {
+                const alt = findNonDvAlternative(target);
                 if (alt) {
                     target = alt;
                     ElMessage.info('DV 片源浏览器播放会偏色，已自动切换为非 DV 版本');
@@ -1670,18 +2053,36 @@ const app = createApp({
                     ElMessage.warning('该集只有 DV 版本，浏览器播放会偏色，建议用「外部播放器打开」');
                 }
             }
+            if (isLosslessAudio(target)) {
+                ElMessage.warning('该版本音轨是 DTS / TrueHD，浏览器解不了会无声，建议点「外部播放器打开」用 VLC/Infuse 播放');
+            }
             const name = (target.strm_name || target.name || 'video.mp4');
-            // 断点续播：有历史且没看完（距结尾 >30s）才跳转
             const hist = historyResume.value[target.id];
             let resume = 0;
             if (hist && hist.duration > 0) {
                 const pos = Number(hist.position) || 0;
                 if (pos > 5 && pos < hist.duration - HISTORY_RESUME_TAIL) resume = pos;
             }
-            // 带 media_id：让后端按这条媒体自己的 play_source 取链（未设置则跟随全局）
+            if (selectedMedia.value) selectedMedia.value.__recentMediaId = target.id;
             openPlayer(name, `/play/${target.source_link_id}/${encodeURIComponent(name)}?media_id=${target.id}`,
                 { mediaId: target.id, resume });
         };
+        const versionQuality = (v) => {
+            const s = (v.source_name || v.strm_name || '') + ' ' + (v.quality || '');
+            const m = s.match(/2160p|4K|1080p|720p|480p/i);
+            return m ? m[0].toUpperCase() : '';
+        };
+        const playMedia = (m) => {
+            const vers = m && m.__versions;
+            if (vers && vers.length > 1) {
+                versionPicker.versions = vers;
+                versionPicker.epLabel = '第 ' + (Number(m.episode) || 0) + ' 集';
+                versionPicker.visible = true;
+                return;
+            }
+            doPlay(m);
+        };
+        const playVersion = (v) => { versionPicker.visible = false; doPlay(v); };
 
         // 单条媒体播放来源：'' = 跟随全局；'mine' = 自己的转存分享；'original' = 原始来源分享
         const setMediaPlaySource = async (m, val) => {
@@ -1783,6 +2184,57 @@ const app = createApp({
                 } else ElMessage.warning(r.data.message || 'TMDB 未命中');
             } catch (e) { ElMessage.error('刮削失败: ' + e.message); }
             finally { loading.value = false; }
+        };
+
+        // TMDB 手动搜索绑定弹窗：纠正误识别/补海报。打开时默认填作品名。
+        const tmdbSearchVisible = ref(false);
+        const tmdbSearchKw = ref('');
+        const tmdbCandidates = ref([]);
+        const tmdbSearchBusy = ref(false);
+        const tmdbBindBusy = ref(false);
+        const tmdbSearchTarget = ref(null);   // 当前操作的 media 对象
+        const openTmdbSearch = (m) => {
+            if (!m) return;
+            tmdbSearchTarget.value = m;
+            tmdbSearchKw.value = (m.name || '').replace(/\s*\(\d{4}\).*$/, '').trim() || (m.name || '');
+            tmdbCandidates.value = [];
+            tmdbSearchVisible.value = true;
+            if (tmdbSearchKw.value) doTmdbSearch();
+        };
+        const doTmdbSearch = async () => {
+            const kw = (tmdbSearchKw.value || '').trim();
+            if (!kw) return;
+            tmdbSearchBusy.value = true;
+            try {
+                const r = await (await fetch(`/api/tmdb/search?q=${encodeURIComponent(kw)}`)).json();
+                if (r.success) tmdbCandidates.value = r.data || [];
+                else ElMessage.warning(r.data?.message || '搜索失败');
+            } catch (e) { ElMessage.error('搜索失败: ' + e.message); }
+            finally { tmdbSearchBusy.value = false; }
+        };
+        const bindTmdbCandidate = async (c) => {
+            const m = tmdbSearchTarget.value;
+            if (!m) return;
+            try {
+                await ElMessageBox.confirm(
+                    `绑定到《${c.name}${c.year ? ' (' + c.year + ')' : ''}》？\n将更新该作品全部集的名称/海报/简介/评分与 TMDB 编号。`,
+                    '确认绑定 TMDB', { confirmButtonText: '绑定', cancelButtonText: '取消' });
+            } catch (e) { return; }
+            tmdbBindBusy.value = true;
+            try {
+                const r = await (await fetch(`/api/media/${m.id}/bind`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ tmdb_id: c.tmdb_id, media_type: c.media_type }),
+                })).json();
+                if (r.success) {
+                    ElMessage.success(`已绑定：${r.data.name}（${r.data.rows} 集）`);
+                    tmdbSearchVisible.value = false;
+                    mediaDialogVisible.value = false;
+                    loadMedia();
+                } else ElMessage.warning(r.data?.message || '绑定失败');
+            } catch (e) { ElMessage.error('绑定失败: ' + e.message); }
+            finally { tmdbBindBusy.value = false; }
         };
 
         // 补全封面：分批刮，每批回来就刷新媒体库（海报逐个出现），按钮自身转圈，
@@ -2500,6 +2952,7 @@ const app = createApp({
                 loadDavServer(), loadDavConns(), loadAiCfg(), loadTmdbCfg(), loadPlaySource(),
                 loadQqStatus(), loadChatHistory(), loadLibraryCfg(), loadVioMonitor(),
                 loadPansouCfg(), loadDrama(), loadHistory(), loadDramaNotify(),
+                loadMagnetFillCfg(), loadMagnetTasks(),
             ];
             if (authStatus.logged_in) batch.push(loadDirectoryTree(), loadMyShares());
             loadDiskInfo();
@@ -2539,10 +2992,13 @@ const app = createApp({
             links, totalLinks, currentPage, pageSize, filterStatus, linkSelection, mobileChecked,
             strmFiles, strmMode, strmModeEdit, externalBaseUrl, strmUploadCidText,
             mediaItems, mediaCategory, mediaKeyword, mediaCounts, mediaEpisodes, mediaTotal,
+            mediaMinYear, YEAR_OPTIONS, mediaSort, SORT_OPTIONS, filteredMedia, regionLabel,
+            providerLabel,
             mediaSuggest, suggestBusy, loadSuggest, pickSuggest,
             groupedMedia,
             CAT_LABELS, CAT_ORDER, catLabel, isEpisodeCat,
             mediaDialogVisible, selectedMedia,
+            detailSeasons, detailCurSeason, detailCurrentEps, detailHasTotal,
             davServer, davConns, davForm, davBrowseVisible, browseConn, browsePath, browseItems, browseLoading,
             aiCfg, aiModels, aiCandidates, aiSelection, aiResults, aiStatusFilter,
             tmdbCfg,
@@ -2556,8 +3012,11 @@ const app = createApp({
             playLink, playLinkByName, openPlayer, closePlayer, playMedia, setMediaPlaySource, isDvMedia,
             playerVisible, playerUrl, playerTitle,
             loadMedia, scanMedia, showMediaDetail, showMediaGroup, playMedia, removeMedia, aiRenameOne,
+            versionPicker, playVersion, versionQuality, detailOwnedCount,
             epTitle,
             scrapeMediaOne, scrapeAllMedia, reclassifyMedia, scrapeBusy, scrapeProgress, scrapeMissed, scrapeMissedNames, loadTmdbCfg, saveTmdbCfg, testTmdb,
+            tmdbSearchVisible, tmdbSearchKw, tmdbCandidates, tmdbSearchBusy, tmdbBindBusy,
+            openTmdbSearch, doTmdbSearch, bindTmdbCandidate,
             saveDavServer, saveDavEnabled, addDavConn, removeDavConn, testDavConn, browseDavConn, browseDavPath, parentPath, joinDavPath, downloadDavFile,
             saveAiCfg, loadAiModels, testAi, loadAiCandidates, runAiRename, openAiTab, openTransCfg, saveChatModel, toggleAiRenameBox,
             // 播放来源
@@ -2586,6 +3045,12 @@ const app = createApp({
             pansouKeywordsText, pansouBlacklistText, pansouWhitelistText, pansouFormatsText,
             pansouStrategyHint, pansouStatusType,
             loadPansouCfg, savePansouCfg, scanPansouNow, loadPansouResults, testPansouConn,
+            // 磁力补集
+            magnetFillCfg, magnetFillBlacklistText, magnetFillQuota, magnetTasks, magnetPreview,
+            loadMagnetFillCfg, saveMagnetFillCfg, openMagnetPreview, runMagnetPreview,
+            onMagnetSelect, runMagnetFill, loadMagnetTasks,
+            magnetTaskText, magnetTaskTag, magnetTaskRetryable, magnetTaskFinal,
+            retryMagnetTask, cancelMagnetTask,
             stateText, stateTagType, shareTagType, shareTagText,
         };
     }

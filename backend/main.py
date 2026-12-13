@@ -20,7 +20,7 @@ from pathlib import Path as _Path
 
 from config import APP_HOST, APP_PORT, APP_DEBUG, UPLOAD_DIR, STRM_DIR
 from database import (init_db, ShareLinkModel, TaskModel, SettingsModel,
-                      MediaModel, WebDAVConnectionModel)
+                      MediaModel, WebDAVConnectionModel, TmdbMetaModel)
 from p115_client import P115Client, extract_115_links_from_text
 from task_service import task_service
 from play_service import resolve_play_url
@@ -115,6 +115,16 @@ app.add_middleware(GZipMiddleware, minimum_size=1024)
 # 使用绝对路径，确保从任何目录启动都能找到文件
 BASE_DIR = Path(__file__).parent.parent
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "frontend" / "static")), name="static")
+
+
+@app.middleware("http")
+async def static_no_cache(request, call_next):
+    # 静态资源（JS/CSS）每次用 ETag 校验：没变走 304，变了才重下。
+    # 防止旧版 app.js 被浏览器启发式长期缓存，导致手机拿到过期代码。
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
 
 
 class LoginRequest(BaseModel):
@@ -1426,7 +1436,103 @@ async def media_scrape_one(media_id: int):
                       rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
                       original_name=t.get("original_name") or None,
                       identify_source="tmdb")
+    _save_tmdb_meta(t)
     return {"success": True, "data": t}
+
+
+@app.get("/api/tmdb/search")
+async def tmdb_search(q: str = "", limit: int = 12):
+    """用户手动搜 TMDB：返回候选列表（不自动选最佳），供「重新识别」弹窗选择绑定。"""
+    if not (q or "").strip():
+        return {"success": True, "data": []}
+    if not tmdb_service.tmdb_enabled():
+        return {"success": False, "data": {"message": "请先在设置里配置 TMDB Key"}}
+    cands = await tmdb_service.search_candidates(q, limit=limit)
+    if cands is None:
+        return {"success": False, "data": {"message": "TMDB 搜索请求失败（代理/网络超时），请重试"}}
+    return {"success": True, "data": cands}
+
+
+@app.post("/api/media/{media_id}/bind")
+async def media_bind_tmdb(media_id: int, body: dict):
+    """把某条媒体（及同作品所有行）绑定到指定 TMDB id：拉详情 → 写回元数据。
+
+    body: {"tmdb_id": "67063", "media_type": "tv"}  （media_type 可选，缺省按分类推）
+    用于用户在搜索弹窗里手动选定一个结果纠正误识别。
+    """
+    tid = str((body or {}).get("tmdb_id") or "").strip()
+    if not tid:
+        raise HTTPException(status_code=400, detail="缺少 tmdb_id")
+    group = MediaModel.get_work_group(media_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    sample = group[0]
+    media_type = (body or {}).get("media_type") or (
+        "tv" if sample.get("category") in ("tv", "anime", "variety", "cartoon", "doc") else "movie")
+    t = await tmdb_service.detail_by_id(tid, media_type=media_type)
+    if not t:
+        return {"success": False, "data": {"message": "TMDB 未返回该 id 的详情"}}
+    cat = category_rules.classify_by_genres(t.get("genres") or [],
+                                            t.get("media_type") or media_type,
+                                            t.get("name") or sample.get("name") or "",
+                                            t.get("keywords") or [])
+    if not (t.get("genres") or []):
+        cat = t.get("media_type") or sample.get("category")
+    # 绑定到同作品全部行（保留各行的 season/episode/source 等单集信息）
+    for it in group:
+        MediaModel.update(it["id"], name=t["name"], year=t.get("year"), category=cat,
+                          poster_url=t.get("poster_url") or None,
+                          overview=t.get("overview") or None,
+                          rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
+                          original_name=t.get("original_name") or None,
+                          identify_source="tmdb")
+    _save_tmdb_meta(t)
+    return {"success": True, "data": {"name": t.get("name"), "year": t.get("year"),
+                                      "category": cat, "rows": len(group),
+                                      "total_episodes": t.get("total_episodes")}}
+
+
+def _save_tmdb_meta(t: dict) -> None:
+    """把刮削/详情结果里的作品级字段存进 tmdb_meta（按 tmdb_id）。"""
+    if not t or not t.get("tmdb_id"):
+        return
+    TmdbMetaModel.upsert(
+        t["tmdb_id"],
+        total_episodes=t.get("total_episodes"),
+        total_seasons=t.get("total_seasons"),
+        last_episode=t.get("last_episode"),
+        origin_country=t.get("origin_country"),
+    )
+
+
+@app.get("/api/media/{media_id}/tmdb-meta")
+async def media_tmdb_meta(media_id: int):
+    """取某条媒体所属作品的 TMDB 总集数/总季数/最新一集。
+
+    已抓取过（tmdb_meta 有行）直接返回，0 出网；未抓取则用 tmdb_id 调
+    detail_by_id（带 single-flight + 7 天缓存）后落库再返回。前端详情弹窗
+    打开时静默调用，不阻塞 UI。
+    """
+    item = MediaModel.get(media_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="条目不存在")
+    tid = (item.get("tmdb_id") or "").strip()
+    if not tid:
+        return {"success": False, "data": {"message": "该作品尚未绑定 TMDB"}}
+    cached = TmdbMetaModel.get(tid)
+    # 缓存命中且已有地区 → 直接返回（0 出网）。
+    # origin_country 为空（旧数据加列前抓的）→ 重取一次补全，走 7 天缓存不重复出网。
+    if cached and (cached.get("origin_country") or "").strip():
+        return {"success": True, "data": cached}
+    media_type = "tv" if item.get("category") in (
+        "tv", "anime", "variety", "cartoon", "doc") else "movie"
+    t = await tmdb_service.detail_by_id(tid, media_type=media_type)
+    if not t:
+        # 负缓存已记，但仍写一行标记「已抓取」避免反复出网
+        TmdbMetaModel.upsert(tid)
+        return {"success": False, "data": {"message": "TMDB 未返回详情"}}
+    _save_tmdb_meta(t)
+    return {"success": True, "data": TmdbMetaModel.get(tid)}
 
 
 @app.post("/api/media/scrape-all")
@@ -1536,6 +1642,7 @@ async def media_scrape_all(request: dict = None):
                                   rating=t.get("rating"), tmdb_id=t.get("tmdb_id") or None,
                                   original_name=t.get("original_name") or None,
                                   identify_source="tmdb")
+                _save_tmdb_meta(t)
             ok += 1
         else:
             fail += 1
@@ -1550,8 +1657,10 @@ async def media_scrape_all(request: dict = None):
 
 @app.get("/api/media/list")
 async def media_list(category: Optional[str] = None, keyword: Optional[str] = None,
-                     limit: int = 500, offset: int = 0):
-    items = MediaModel.list_all(category=category, keyword=keyword, limit=limit, offset=offset)
+                     limit: int = 500, offset: int = 0,
+                     provider: Optional[str] = None):
+    items = MediaModel.list_all(category=category, keyword=keyword, limit=limit,
+                                offset=offset, provider=provider or None)
     # 统计口径：按「作品」算（一部剧不论多少集都算 1），不是按入库行数（一行=一集）。
     counts = {c: MediaModel.count_works(category=c) for c in category_rules.ALL_CATEGORIES}
     counts["all"] = MediaModel.count_works()
@@ -1565,6 +1674,34 @@ async def media_list(category: Optional[str] = None, keyword: Optional[str] = No
             "counts": counts,
             "episodes": episodes,
             # 兼容旧前端字段
+            "movie": counts["movie"],
+            "tv": counts["tv"],
+        },
+    }
+
+
+@app.get("/api/media/works")
+async def media_works(category: Optional[str] = None, keyword: Optional[str] = None,
+                      sort: str = "name", limit: int = 100000, offset: int = 0,
+                      provider: Optional[str] = None):
+    """海报墙列表：每部作品只返回一条代表行（瘦身，首屏秒开）。
+
+    详情弹窗的分集/多源通过 /api/media/work?work_key= 懒取。
+    sort: name / rating / newest / hottest。
+    """
+    items = MediaModel.list_works(category=category, keyword=keyword, sort=sort,
+                                  limit=limit, offset=offset, provider=provider or None)
+    counts = {c: MediaModel.count_works(category=c) for c in category_rules.ALL_CATEGORIES}
+    counts["all"] = MediaModel.count_works()
+    episodes = {c: MediaModel.count_episodes(category=c) for c in category_rules.ALL_CATEGORIES}
+    episodes["all"] = MediaModel.count_episodes()
+    return {
+        "success": True,
+        "data": {
+            "items": items,
+            "total": MediaModel.count_works(category=category),
+            "counts": counts,
+            "episodes": episodes,
             "movie": counts["movie"],
             "tv": counts["tv"],
         },
@@ -2179,6 +2316,166 @@ async def get_pansou_results():
             "results": pansou_service.get_results(),
             "status": pansou_service.get_status(),
         }}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============ 磁力补集：盘搜磁力 → 115 云下载 → 分享 → 删源 → STRM ============
+
+class MagnetFillConfigRequest(BaseModel):
+    enabled: Optional[bool] = None             # 后台推进总开关
+    write_enabled: Optional[bool] = None       # 写 115 总开关（默认关）
+    delete_after_share: Optional[bool] = None  # 分享成功后删网盘源文件
+    daily_quota: Optional[int] = None          # 每日最多新增任务数
+    allow_pack: Optional[bool] = None          # 是否允许合集/整包磁力
+    cid: Optional[str] = None                  # 保存目录 cid（空=自动取/建）
+    extra_blacklist: Optional[List[str]] = None  # 用户追加的成人/违规词
+
+
+class MagnetFillPreviewRequest(BaseModel):
+    title: str                                 # 作品名（媒体库里已有）
+    tmdb_id: Optional[str] = None
+    season: Optional[int] = 1
+    episodes: Optional[List[int]] = None       # 只预演指定集；不传=全部缺集
+
+
+class MagnetFillRunRequest(BaseModel):
+    title: str
+    tmdb_id: Optional[str] = None
+    season: Optional[int] = 1
+    year: Optional[int] = 0
+    category: Optional[str] = ""
+    items: List[Dict[str, Any]]                # [{info_hash, episode, magnet, note, source}]
+    confirm: bool = False                      # 必须 true 才真的写
+
+
+@app.get("/api/magnet-fill/config")
+async def get_magnet_fill_config():
+    try:
+        import magnet_fill_service
+        return {"success": True, "data": {
+            "config": magnet_fill_service.load_config(),
+            "quota": magnet_fill_service.quota_info(),
+        }}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/magnet-fill/config")
+async def set_magnet_fill_config(req: MagnetFillConfigRequest):
+    try:
+        import magnet_fill_service
+        payload = {k: v for k, v in req.model_dump().items() if v is not None}
+        cfg = magnet_fill_service.save_config(payload)
+        return {"success": True, "data": {
+            "config": cfg, "quota": magnet_fill_service.quota_info()}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/magnet-fill/quota")
+async def get_magnet_fill_quota():
+    try:
+        import magnet_fill_service
+        return {"success": True, "data": magnet_fill_service.quota_info()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/magnet-fill/preview")
+async def preview_magnet_fill(req: MagnetFillPreviewRequest):
+    """预演：缺集 + 磁力候选 + 内容门结论。零写入、零 115 请求。"""
+    try:
+        import magnet_fill_service
+        r = await asyncio.to_thread(
+            magnet_fill_service.preview, req.title, req.tmdb_id or "",
+            int(req.season or 1), req.episodes)
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/magnet-fill/run")
+async def run_magnet_fill(req: MagnetFillRunRequest):
+    """提交勾选的候选。write_enabled 未开或 confirm!=true 一律 403。"""
+    try:
+        import magnet_fill_service
+        cfg = magnet_fill_service.load_config()
+        if not cfg.get("write_enabled"):
+            raise HTTPException(status_code=403,
+                                detail="写 115 开关未开启（write_enabled），拒绝提交")
+        if not req.confirm:
+            raise HTTPException(status_code=403, detail="缺少 confirm=true，拒绝提交")
+        r = magnet_fill_service.submit(
+            [dict(x) for x in req.items], req.title, req.tmdb_id or "",
+            int(req.season or 1), int(req.year or 0), req.category or "")
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.get("/api/magnet-fill/tasks")
+async def list_magnet_fill_tasks(limit: int = 200):
+    try:
+        import magnet_fill_service
+        return {"success": True, "data": {
+            "tasks": magnet_fill_service.list_tasks(limit=limit),
+            "quota": magnet_fill_service.quota_info(),
+        }}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/magnet-fill/tasks/{task_id}/retry")
+async def retry_magnet_fill_task(task_id: int):
+    try:
+        import magnet_fill_service
+        r = magnet_fill_service.retry(task_id)
+        if not r.get("ok"):
+            raise HTTPException(status_code=409, detail=r.get("error") or "重试失败")
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/api/magnet-fill/tasks/{task_id}/cancel")
+async def cancel_magnet_fill_task(task_id: int):
+    try:
+        import magnet_fill_service
+        r = magnet_fill_service.cancel(task_id)
+        if not r.get("ok"):
+            raise HTTPException(status_code=409, detail=r.get("error") or "取消失败")
+        return {"success": True, "data": r}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.delete("/api/magnet-fill/tasks/{task_id}")
+async def delete_magnet_fill_task(task_id: int):
+    try:
+        import magnet_fill_service
+        if not magnet_fill_service.MagnetFillModel.get(task_id):
+            raise HTTPException(status_code=404, detail="任务不存在")
+        magnet_fill_service.MagnetFillModel.delete(task_id)
+        return {"success": True, "data": {"deleted": task_id}}
     except HTTPException:
         raise
     except Exception as e:

@@ -120,8 +120,10 @@ _SYSTEM_PROMPT = """你是「115 分享媒体库管理助手」，用中文回�
 - link.rename: link_ids(必填，整数数组), apply_library(可选，默认true), scrape(可选，默认true)
 - link.process: text(必填，用户给的115分享链接原文)
 - pansou.scan: dry_run(可选，默认true)。**只适用于「按已配置的监控关键词跑一轮」，不需要用户给关键词**；关键词为空时就是全量最新收录扫描
-- pansou.search: keyword(必填，用户要搜的作品名/资源名), limit(可选，默认10)。
+- pansou.search: keyword(必填，用户要搜的作品名/资源名), limit(可选，默认10), cloud(可选，逗号分隔的网盘类型，如 "115,quark"；留空=搜全部可搜网盘：115/夸克/百度/天翼/UC)。
   ⚠️ 用户说「搜一下 XX」「找一下 XX 的资源」「有没有 XX」→ 一律用 pansou.search，把 XX 填进 keyword，**不要用 pansou.scan**
+  ⚠️ 用户明确指定网盘（「搜夸克的 XX」「只看百度盘」「115 搜 XX」）→ cloud 填该网盘类型（115/quark/baidu/tianyi/uc）；没指定就留空，搜全部
+  ⚠️ 目前只 115 支持自动入库播放；夸克/百度/天翼/UC 的搜索结果只展示，暂未接入入库（后续阶段开放）。回复里对非 115 结果标注网盘名即可
 - pansou.monitor: enabled(可选，true=开启盘搜自动监控 / false=关闭), keywords(可选，字符串数组), interval(可选，整数秒), limit(可选，整数), min_year(可选，整数，作品年份下限，0=不限), max_year(可选，整数，作品年份上限，0=不限)
   ⚠️ 用户说「开启盘搜监控」「打开盘搜自动监控」「把盘搜监控关掉/暂停」→ 一律用 pansou.monitor，enabled 填 true/false
   ⚠️ 用户说「不要 2012 年前的视频入库」「2012 年以前的别入库」「只要近年/2020 年之后的」→ 一律用 pansou.monitor，把年份填进 min_year/max_year（「不要早于2012」= min_year 2012）。用户没提年份就别填这两个字段
@@ -449,7 +451,12 @@ async def _ex_pansou_scan(params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
 
 
 async def _ex_pansou_search(params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
-    """按用户关键词即时搜盘搜，只列出候选，不转存不入库。"""
+    """按用户关键词即时搜盘搜，只列出候选，不转存不入库。
+
+    cloud 可选参数（P1 多网盘）：逗号分隔的网盘类型，如 "115,quark"；
+    留空默认搜全部已支持的网盘（115/夸克/百度/天翼/UC）。非 115 结果暂只展示，
+    入库要等对应网盘接入（P2 起）。
+    """
     import pansou_service
     keyword = str(params.get("keyword") or "").strip()
     try:
@@ -458,23 +465,32 @@ async def _ex_pansou_search(params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]
         limit = 10
     if not keyword:
         return "没听出你要搜什么资源，请把作品名说清楚一点（例如「搜一下凡人修仙传」）。", {"ok": False}
+    # 网盘类型：用户指定则用指定的，否则搜全部已支持类型
+    cloud_arg = str(params.get("cloud") or "").strip()
+    if cloud_arg:
+        # 白名单过滤，只认盘搜支持且本服务能归一化的 type
+        wanted = {c.strip() for c in cloud_arg.split(",") if c.strip()}
+        types = ",".join(t for t in pansou_service.SEARCHABLE_CLOUD_TYPES if t in wanted) or "115"
+    else:
+        types = ",".join(pansou_service.SEARCHABLE_CLOUD_TYPES)
     cfg = pansou_service.load_config()
     api_base = cfg.get("api_base") or pansou_service.DEFAULT_API_BASE
     raw = await asyncio.to_thread(pansou_service.search, keyword,
-                                  api_base=api_base, cfg=cfg, limit=limit * 3)
+                                  api_base=api_base, cfg=cfg, limit=limit * 3,
+                                  cloud_types=types)
     err = (pansou_service.get_status().get("error") or "").strip()
     if not raw:
         if err:
             return f"搜索「{keyword}」失败：{err}", {"ok": False, "keyword": keyword, "error": err}
-        return f"盘搜里没搜到「{keyword}」的 115 资源。", {"ok": True, "keyword": keyword, "items": []}
+        return f"盘搜里没搜到「{keyword}」的资源。", {"ok": True, "keyword": keyword, "items": []}
     items = pansou_service.filter_results(raw, cfg)[:limit]
     if not items:
         return (f"搜到 {len(raw)} 条「{keyword}」资源，但都被盘搜配置里的年份/黑白名单/格式过滤掉了。",
                 {"ok": True, "keyword": keyword, "items": [], "filtered": len(raw)})
-    # 同一分享常有 115.com / 115cdn.com 两个域名条目 → 按 share_code 去重
+    # 同一分享常有多个域名条目 → 按 (provider, share_code) 去重
     seen_codes, uniq = set(), []
     for it in items:
-        code = it.get("share_code") or it.get("url")
+        code = (it.get("provider") or "115") + "|" + (it.get("share_code") or it.get("url"))
         if code in seen_codes:
             continue
         seen_codes.add(code)
@@ -486,10 +502,17 @@ async def _ex_pansou_search(params: Dict[str, Any]) -> Tuple[str, Dict[str, Any]
         note = re.sub(r"\s+", " ", note)[:80]
         url = it.get("url") or ""
         pwd = it.get("receive_code") or ""
-        lines.append(f"{i}. {note}\n   {url}" + (f"（提取码 {pwd}）" if pwd else ""))
-    reply = (f"盘搜「{keyword}」找到 {len(items)} 条 115 资源：\n" + "\n".join(lines)
-             + "\n\n想入库哪条，可以把链接发我，我用「处理分享链接」帮你转存整理。")
-    return reply, {"ok": True, "keyword": keyword, "items": items, "count": len(items)}
+        prov = (it.get("provider") or "115").upper()
+        lines.append(f"{i}. [{prov}] {note}\n   {url}" + (f"（提取码 {pwd}）" if pwd else ""))
+    prov_counts: Dict[str, int] = {}
+    for it in items:
+        prov_counts[it.get("provider") or "115"] = prov_counts.get(it.get("provider") or "115", 0) + 1
+    prov_summary = "、".join(f"{p.upper()} {n}条" for p, n in prov_counts.items())
+    reply = (f"盘搜「{keyword}」找到 {len(items)} 条资源（{prov_summary}）：\n"
+             + "\n".join(lines)
+             + "\n\n115 的链接发我可以帮你转存整理入库；其他网盘暂只展示，入库功能接入中。")
+    return reply, {"ok": True, "keyword": keyword, "items": items,
+                   "count": len(items), "cloud": types}
 
 
 # ---------------------------------------------------------------------------

@@ -12,13 +12,15 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 import time
 from collections import defaultdict
 from datetime import datetime
 from typing import Dict, Any, List, Optional, Tuple
 
 from p115_client import P115Client
-from database import TaskModel, SettingsModel, ShareLinkModel, file_fingerprint
+from database import TaskModel, SettingsModel, ShareLinkModel, MediaModel, file_fingerprint
+from config import STRM_DIR
 from ai_service import regex_parse, VIDEO_EXT
 import tmdb_service
 import category_rules
@@ -38,6 +40,27 @@ _QUALITY_TAGS = [
     ("BluRay", re.compile(r"BluRay|BDRip|REMUX", re.I)),
     ("WEB-DL", re.compile(r"WEB-?DL|WEBRip", re.I)),
 ]
+
+
+# 编码 / 音轨标签提取（与画质一样从源文件名里捞，缺就省略）
+# 音轨返回「命中原词的大写」（DDP5.1 / DTS-HD / ATMOS …），与云端既有命名一致，
+# 保证「现名 → 再提取 → 重渲染」幂等，巡检不会因标签大小写/取舍差异反复改名重传。
+_AUDIO_RE = re.compile(
+    r"\b(AAC|EAC3|AC3|DTS(?:-HD)?(?:\.?MA)?|TrueHD|Atmos|FLAC"
+    r"|DDP\d?(?:\.\d)?|Dolby\s?Digital)\b", re.I)
+
+
+def extract_codec_audio(*names: str) -> Tuple[str, str]:
+    """从文件名（和父目录名）提取编码与音轨，归一化为短标签。"""
+    joined = " ".join(n for n in names if n)
+    codec = ""
+    if re.search(r"\b(?:HEVC|H\.?265|x265)\b", joined, re.I):
+        codec = "HEVC"
+    elif re.search(r"\b(?:AVC|H\.?264|x264)\b", joined, re.I):
+        codec = "H.264"
+    m = _AUDIO_RE.search(joined)
+    audio = m.group(1).upper() if m else ""
+    return codec, audio
 
 
 def _extract_quality(*names: str) -> str:
@@ -69,8 +92,12 @@ def _safe_name(s: str) -> str:
 # 默认目录模板产出 `美人图 (2008) {tmdb-60192}` 这种带 TMDB 标记的名字：
 # 标记留在文件名里，刮削工具（Emby/媒体库）可据此精准匹配，且同名作品不会混淆。
 DEFAULT_DIR_TEMPLATE = "{title} ({year}) {tmdb-id}"
-DEFAULT_EPISODE_TEMPLATE = "{title} S{sxx}E{exx}【{quality}】"
-DEFAULT_MOVIE_TEMPLATE = "{title} ({year})【{quality}】"
+# 媒体库标准（用户指定，照 115 云盘译文规范）：
+#   剧集 `凡人修仙传 第198集 1080p HEVC AAC`
+#   电影 `奥本海默 (2023) 4K HDR BluRay HEVC AAC`
+# 缺项自动省略，不写 Unknown；多季作品季号在前（第2季 第3集）。
+DEFAULT_EPISODE_TEMPLATE = "{title} {season_label}第{episode}集 {quality} {codec} {audio}"
+DEFAULT_MOVIE_TEMPLATE = "{title} ({year}) {quality} {codec} {audio}"
 
 # 模板里可用的魔法变量
 _TEMPLATE_VARS = {
@@ -78,6 +105,11 @@ _TEMPLATE_VARS = {
     "year": "年份（无则 Unknown）",
     "tmdb-id": "TMDB ID，渲染成 {tmdb-60192}",
     "quality": "画质标签（4K/DV/HDR…）",
+    "codec": "视频编码（HEVC/H.264）",
+    "audio": "音轨（AAC/DDP5.1/DTS-HDMA…）",
+    "season": "季号（数字）",
+    "season_label": "多季作品渲染成「第2季 」，单季为空",
+    "episode": "集号（数字）",
     "sxx": "季号 2 位（01）",
     "exx": "集号 2 位（01）",
     "ext": "扩展名（不含点）",
@@ -106,6 +138,11 @@ def render_template(template: str, info: Dict[str, Any], ext: str = "") -> str:
         "year": str(year),
         "tmdb-id": _tmdb_marker(info),
         "quality": info.get("quality") or "",
+        "codec": info.get("codec") or "",
+        "audio": info.get("audio") or "",
+        "season_label": info.get("season_label") or "",
+        "season": str(season),
+        "episode": str(episode),
         "sxx": f"{season:02d}",
         "exx": f"{episode:02d}",
         "ext": (ext or "").lower(),
@@ -119,6 +156,9 @@ def render_template(template: str, info: Dict[str, Any], ext: str = "") -> str:
     out = re.sub(r"\(\s*\)", "()", out)
     # 画质为空时去掉空标签 【】
     out = re.sub(r"【\s*】", "", out)
+    # 新模板缺项省略：折叠空括号与重复空格（"标题 (2023)  " → "标题 (2023)"）
+    out = re.sub(r"[ 	]{2,}", " ", out).strip()
+    out = out.replace(" (Unknown)", "").replace("(Unknown)", "")
     return _safe_name(out)
 
 
@@ -292,14 +332,120 @@ def _work_folder_name(info: Dict[str, Any]) -> str:
     return render_template(_dir_template(), info)
 
 
+# Windows 文件名禁用字符（含全角变体），建目录/文件前统一清洗
+_WIN_INVALID_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_win_segment(s: str) -> str:
+    """清洗单个路径段：去非法字符、去首尾点空格、Windows 保留名兜底。"""
+    s = _WIN_INVALID_RE.sub(" ", s or "").strip(" .")
+    # Windows 保留设备名（CON/PRN/AUX/NUL/COM1…）会让 mkdir 失败
+    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?", s):
+        s = "_" + s
+    return s or "_"
+
+
+def _shorten_segment(seg: str, max_chars: int = 120) -> str:
+    """单段过长会让整路径超 260（或 strm 名本身过长）→ 截到 max_chars。"""
+    seg = (seg or "").strip()
+    if len(seg) <= max_chars:
+        return seg
+    return seg[: max_chars - 1].rstrip(" .") + "…"
+
+
+def strm_relative_dirs(media_info: Dict[str, Any]) -> List[str]:
+    """算 strm 所在的相对目录段（不含根、不含文件名），顺序即层级。
+
+    树结构对齐 tgto123：
+        <分类中文名>/<作品目录名>[/Season N]
+    - 分类中文名走 category_rules.category_label（tv → 剧集）
+    - 作品目录名走 _work_folder_name（`{title} ({year}) {tmdb-id}`）
+    - 仅 use_episode_naming 为真时加 Season 层，季号不补零（对齐 tgto123: Season 1）
+    - 无刮削信息 → 返回 []，落到「未分类」由调用方兜底
+    """
+    if not media_info or not media_info.get("title"):
+        return []
+    cat = category_rules.normalize_category(media_info.get("category") or "movie")
+    segs = [_safe_win_segment(category_rules.category_label(cat))]
+    work = _shorten_segment(_work_folder_name(media_info))
+    segs.append(_safe_win_segment(work))
+    if category_rules.use_episode_naming(cat, media_info.get("season"),
+                                         media_info.get("episode")):
+        season = int(media_info.get("season") or 1)
+        segs.append(f"Season {season}")
+    return [s for s in segs if s]
+
+
+def build_strm_path(media_info: Dict[str, Any], strm_file_name: str,
+                    root_dir: Path = None) -> Path:
+    """构建完整 strm 路径：STRM_DIR / 分类 / 作品 / [Season N] / 文件名。
+
+    - 文件名 stem 由调用方决定（整理场景传原始 file_name 的 stem），
+      这里只负责套目录层级 + 单段清洗 + 长路径防护。
+    - Windows 长路径 >255 会失败：逐层压缩（作品名 → 分类）兜底，仍超长则
+      截断 stem。极端情况下文件名降到 8 字符仍超长（几乎不可能）→ 抛 ValueError，
+      由调用方决定是否降级落到未分类。
+    """
+    root = root_dir or STRM_DIR
+    base_segs = strm_relative_dirs(media_info)
+    fname = _shorten_segment(_safe_win_segment(strm_file_name), 200)
+
+    def _assemble(segs: List[str], name: str) -> Path:
+        p = Path(root, *segs, name)
+        return Path("\\\\?\\" + str(p.resolve())) if str(p).startswith("\\\\?\\") else p
+
+    # 逐层尝试缩短作品目录名
+    for cap in (120, 80, 50, 30, 20, 12):
+        segs = list(base_segs)
+        if len(segs) >= 2:
+            segs[1] = _shorten_segment(segs[1], cap)
+        cand = _assemble(segs, fname)
+        if len(str(cand)) <= 250:
+            return cand
+    # 兜底：截 stem
+    stem = Path(fname).stem
+    ext = Path(fname).suffix
+    for cap in (150, 100, 60, 30, 8):
+        short = (_shorten_segment(stem, cap) or "x") + ext
+        cand = _assemble(base_segs, short)
+        if len(str(cand)) <= 250:
+            return cand
+    raise ValueError(f"strm 路径过长无法收敛: {base_segs} / {strm_file_name}")
+
+
 def _episode_file_name(info: Dict[str, Any], ext: str) -> str:
-    """剧集文件名：默认 `标题 S01E01【4K DV】.mkv`（Emby 通用标准，集名不带年份）。"""
-    return render_template(_episode_template(), info, ext) + f".{ext}"
+    """剧集文件名：默认 `凡人修仙传 第198集 1080p HEVC AAC.mkv`。
+
+    多季作品（媒库里同名作品出现不止一个季）加季号前缀 `第2季 第3集`，
+    否则不同季的同集号会算出同名文件互相覆盖。
+    """
+    info2 = dict(info)
+    if "season_label" not in info2:
+        info2["season_label"] = _season_label(info2)
+    return render_template(_episode_template(), info2, ext) + f".{ext}"
+
+
+def _season_label(info: Dict[str, Any]) -> str:
+    """多季作品返回 `第N季 `（带尾空格），单季/未知返回空串。"""
+    season = info.get("season")
+    if season is None:
+        return ""
+    try:
+        rows = MediaModel.list_by_work(name=info.get("title"),
+                                       tmdb_id=info.get("tmdb_id"))
+        seasons = {int(r.get("season") or 1) for r in rows}
+        if len(seasons) > 1:
+            return f"第{int(season)}季 "
+    except Exception:
+        logger.warning("季号前缀判定失败: %s", info.get("title"), exc_info=True)
+    return ""
 
 
 def _movie_file_name(info: Dict[str, Any], ext: str) -> str:
-    """电影文件名：默认 `标题 (年份)【4K HDR】.mkv`。"""
-    return render_template(_movie_template(), info, ext) + f".{ext}"
+    """电影文件名：默认 `奥本海默 (2023) 4K HDR BluRay HEVC AAC.mkv`。无年份时省略括号。"""
+    name = render_template(_movie_template(), info, ext)
+    name = name.replace(" (Unknown)", "").replace("(Unknown)", "")
+    return name + f".{ext}"
 
 
 def _ext(name: str) -> str:

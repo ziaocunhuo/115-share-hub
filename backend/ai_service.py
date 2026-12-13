@@ -421,9 +421,15 @@ def regex_parse(file_name: str, fallback_title: Optional[str] = None) -> Dict[st
             pass
         else:
             title = ""
-    # 标题只剩年份 → 无效标题（避免 "2026 (2012)" 这种空壳名）。
-    # 仅当这个年份就是本次解析出的年份时才算残留（"2001" 这种真片名保留）。
-    if title and year and re.fullmatch(r"(?:19|20)\d{2}", title.strip()):
+    # 标题只剩 4 位年份形态（19xx/20xx）→ 无效标题。
+    # 这类是「年份被当成片名」的垃圾：`2019 (2019)` / `2026 (2012)` /
+    # `2016.S01E30`（无显式年份，year 可能为 None）。不拦的话会去 TMDB 搜到一部
+    # 恰好同名的冷门片，海报/剧情全对不上（实测 2016 被绑成 2010 年某片）。
+    # 按用户口径「宁愿不要纯数字片也不凑数量」：只要是 19xx/20xx 形态的纯数字
+    # 标题就丢弃（1883/17/29 不在年份区间，保留）。
+    # 代价：真·以年份命名的片（《1921》《1917》《2046》）若裸文件名不带年份或
+    # tmdb 标注会被跳过——加年份或 (tmdbid=xxx) 标注即可正常入库。
+    if title and re.fullmatch(r"(?:19|20)\d{2}", title.strip()):
         title = ""
 
     is_tv = episode is not None or season is not None

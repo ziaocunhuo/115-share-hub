@@ -83,9 +83,50 @@ STRATEGY_LABELS = {
 VIDEO_EXT = ".mp4 .mkv .avi .ts .m2ts .mov .wmv .flv .iso .strm".split()
 
 _YEAR_RE = re.compile(r"(19|20)\d{2}")
+# 115 分享链接（含 115cdn 镜像）
 _SHARE_URL_RE = re.compile(
     r"https?://(?:115\.com|115cdn\.com|anxia\.com)/s/([a-zA-Z0-9]+)(?:\?password=([a-zA-Z0-9]+))?")
 _PWD_RE = re.compile(r"[?&]password=([a-zA-Z0-9]+)")
+# 磁力 info_hash（btih 32 位 hex 或 40 位 base32/hex）
+_BTIH_RE = re.compile(r"[?&]xt=urn:btih:([a-zA-Z0-9]{32,40})", re.I)
+
+# 多网盘：盘搜 cloud_type → provider 名 + 该网盘的分享链接正则（提取分享码+口令）。
+# 口令提取各网盘形态不一，正则抓不到时留空，由上层 provider.parse_share 再处理。
+# 夸克：pan.quark.cn/s/{code}?pwd=xxx（?password 也可能有）
+# 百度：pan.baidu.com/s/{code}?pwd=xxx；提取码 4 位
+# 天翼：cloud.189.cn/t/{code} 或 web/v/{code}?code=xxx
+# UC：drive.uc.cn/s/{code}（口令可能在 url 的 pwd/extractcode）
+# 139：yun.139.com 分享（盘搜暂无 139 type，预留）
+# 豆包：相关搜索里暂无独立 type，P6 再看
+_CLOUD_PROVIDER_MAP: Dict[str, Dict[str, Any]] = {
+    "115": {
+        "provider": "115",
+        "url_re": _SHARE_URL_RE,
+        "pwd_re": _PWD_RE,
+    },
+    "quark": {
+        "provider": "quark",
+        "url_re": re.compile(r"https?://pan\.quark\.cn/s/([a-zA-Z0-9]+)", re.I),
+        "pwd_re": re.compile(r"[?&](?:pwd|password|passcode)=([a-zA-Z0-9]+)", re.I),
+    },
+    "baidu": {
+        "provider": "baidu",
+        "url_re": re.compile(r"https?://pan\.baidu\.com/s/([a-zA-Z0-9_\-]+)", re.I),
+        "pwd_re": re.compile(r"[?&](?:pwd|password)=([a-zA-Z0-9]+)", re.I),
+    },
+    "tianyi": {
+        "provider": "tianyi",
+        "url_re": re.compile(r"https?://cloud\.189\.cn/(?:t|web/v|webclient|share)/([a-zA-Z0-9]+)", re.I),
+        "pwd_re": re.compile(r"[?&](?:code|pwd|password|accessCode)=([a-zA-Z0-9]+)", re.I),
+    },
+    "uc": {
+        "provider": "uc",
+        "url_re": re.compile(r"https?://drive\.uc\.cn/s/([a-zA-Z0-9]+)", re.I),
+        "pwd_re": re.compile(r"[?&](?:pwd|password|passcode|extractcode)=([a-zA-Z0-9]+)", re.I),
+    },
+}
+# 盘搜支持且 P1 起可搜索的 type（不含 mobile/magnet；magnet 走单独磁力通道）
+SEARCHABLE_CLOUD_TYPES = ("115", "quark", "baidu", "tianyi", "uc")
 
 # 运行状态（持久化到 settings）
 _state: Dict[str, Any] = {
@@ -284,17 +325,20 @@ def _auth_headers(api_base: str, user: str, password: str) -> Dict[str, str]:
 
 
 def build_search_params(keyword: str, cfg: Optional[Dict[str, Any]] = None,
-                        refresh: bool = False) -> Dict[str, Any]:
-    """拼盘搜搜索参数（GET 方式，cloud_types=115）。
+                        refresh: bool = False,
+                        cloud_types: str = "115") -> Dict[str, Any]:
+    """拼盘搜搜索参数（GET 方式，默认 cloud_types=115）。
 
     ⚠️ 刻意**不下发服务端 filter**：实测它按「标题文本 + 收录时间(datetime)」匹配，
     而本模块的年份/黑白名单语义是「作品年份 + 标题」，两者会打架
     （例如黑名单填 2025，服务端会把 2025 年收录的条目整批剔掉 → 误杀）。
     所有过滤一律本地做，语义才可控。
+
+    :param cloud_types: "115"（默认，现有调用不变）/ "magnet"（磁力补集）
     """
     params: Dict[str, Any] = {
         "kw": keyword,
-        "cloud_types": "115",
+        "cloud_types": cloud_types or "115",
         "res": "merge",
         "src": "all",
     }
@@ -305,11 +349,15 @@ def build_search_params(keyword: str, cfg: Optional[Dict[str, Any]] = None,
 
 def search(keyword: str, api_base: str = DEFAULT_API_BASE,
            limit: int = DEFAULT_LIMIT, cfg: Optional[Dict[str, Any]] = None,
-           refresh: bool = False, allow_empty: bool = False) -> List[Dict[str, Any]]:
-    """按关键词搜索 115 分享，返回归一化后的候选列表。
+           refresh: bool = False, allow_empty: bool = False,
+           cloud_types: str = "115") -> List[Dict[str, Any]]:
+    """按关键词搜索，返回归一化后的候选列表。
 
     :param allow_empty: True 时允许空关键词（实测服务端 kg="" 返回全量最新收录，
                         「未配置关键词」的自动监控靠它跑全量）；默认 False 防误用。
+    :param cloud_types: 网盘类型，逗号分隔多个（如 "115,quark,baidu"），
+                        或单个 "115"（默认）/ "magnet"（磁力，走 _normalize_magnet）。
+                        多 type 时合并结果，每条带 provider 字段。
 
     失败不抛异常，返回空列表并把错误写进 last_error（调用方按需展示）。
     """
@@ -321,8 +369,15 @@ def search(keyword: str, api_base: str = DEFAULT_API_BASE,
     url = f"{base}/api/search"
     headers = _auth_headers(base, str(cfg.get("auth_user") or ""),
                             str(cfg.get("auth_pass") or ""))
+    # 归一化请求 type 列表（去空、去重、保序）
+    req_types = [t.strip() for t in (cloud_types or "115").split(",") if t.strip()]
+    if not req_types:
+        req_types = ["115"]
+    is_magnet = req_types == ["magnet"]
+    # 发给服务端的 type 串（逗号拼接；盘搜支持）
+    send_types = ",".join(req_types)
     try:
-        resp = httpx.get(url, params=build_search_params(kw, cfg, refresh),
+        resp = httpx.get(url, params=build_search_params(kw, cfg, refresh, send_types),
                          headers=headers,
                          timeout=httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT))
         if resp.status_code == 401:
@@ -330,7 +385,7 @@ def search(keyword: str, api_base: str = DEFAULT_API_BASE,
             _token_cache.pop(base, None)
             headers = _auth_headers(base, str(cfg.get("auth_user") or ""),
                                     str(cfg.get("auth_pass") or ""))
-            resp = httpx.get(url, params=build_search_params(kw, cfg, refresh),
+            resp = httpx.get(url, params=build_search_params(kw, cfg, refresh, send_types),
                              headers=headers,
                              timeout=httpx.Timeout(READ_TIMEOUT, connect=CONNECT_TIMEOUT))
         if resp.status_code != 200:
@@ -347,40 +402,88 @@ def search(keyword: str, api_base: str = DEFAULT_API_BASE,
         logger.warning("盘搜接口请求失败 kw=%s base=%s: %s", kw, base, e)
         return []
 
-    items = ((data.get("data") or {}).get("merged_by_type") or {}).get("115") or []
+    merged = (data.get("data") or {}).get("merged_by_type") or {}
     out: List[Dict[str, Any]] = []
-    for it in items:
-        if not isinstance(it, dict):
-            continue
-        norm = _normalize_item(it)
-        if norm:
-            out.append(norm)
+    if is_magnet:
+        for it in (merged.get("magnet") or []):
+            if isinstance(it, dict):
+                norm = _normalize_magnet(it)
+                if norm:
+                    out.append(norm)
+    else:
+        for ct in req_types:
+            mapping = _CLOUD_PROVIDER_MAP.get(ct)
+            if not mapping:
+                continue  # 未接入的 type（如 mobile）跳过
+            for it in (merged.get(ct) or []):
+                if not isinstance(it, dict):
+                    continue
+                norm = _normalize_item(it, mapping)
+                if norm:
+                    out.append(norm)
     # 按收录时间倒序（新的在前），再截断
     out.sort(key=lambda x: (x.get("datetime") or ""), reverse=True)
     return out[:max(1, min(MAX_LIMIT, int(limit or DEFAULT_LIMIT)))]
 
 
-def _normalize_item(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """把盘搜结果归一化成 {url, share_code, receive_code, note, datetime, source, year}。"""
+def search_magnets(keyword: str, api_base: str = DEFAULT_API_BASE,
+                   limit: int = MAX_LIMIT, cfg: Optional[Dict[str, Any]] = None,
+                   refresh: bool = False) -> List[Dict[str, Any]]:
+    """搜磁力链（磁力补集用）。返回 [{"url","info_hash","note","datetime","source","year"}]。"""
+    return search(keyword, api_base=api_base, limit=limit, cfg=cfg, refresh=refresh,
+                  cloud_types="magnet")
+
+
+def _normalize_item(raw: Dict[str, Any],
+                    mapping: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, Any]]:
+    """把盘搜结果归一化成 {url, share_code, receive_code, note, datetime, source, year, provider}。
+
+    :param mapping: 来自 _CLOUD_PROVIDER_MAP 的该网盘配置（url_re/pwd_re/provider）。
+                    不传时按 115 处理（向后兼容单测/旧调用）。
+    """
+    if mapping is None:
+        mapping = _CLOUD_PROVIDER_MAP["115"]
     url = str(raw.get("url") or "").strip()
-    m = _SHARE_URL_RE.search(url)
+    m = mapping["url_re"].search(url)
     if not m:
         return None
     share_code = m.group(1)
-    receive_code = m.group(2) or None
+    receive_code = m.group(2) if m.lastindex and m.lastindex >= 2 else None
     if not receive_code:
         raw_pwd = str(raw.get("password") or "").strip()
         if raw_pwd:
             receive_code = raw_pwd
     if not receive_code:
-        pm = _PWD_RE.search(url)
+        pm = mapping["pwd_re"].search(url)
         if pm:
             receive_code = pm.group(1)
     note = str(raw.get("note") or "").strip()
     return {
+        "provider": mapping["provider"],
         "url": url,
         "share_code": share_code,
         "receive_code": receive_code,
+        "note": note,
+        "datetime": str(raw.get("datetime") or ""),
+        "source": str(raw.get("source") or ""),
+        "year": extract_year(note),
+    }
+
+
+def _normalize_magnet(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """把盘搜磁力结果归一化成 {url, info_hash, note, datetime, source, year}。
+
+    磁力条目字段实测只有 url/password/note/datetime/source 五个，
+    没有 share_code；info_hash 从 xt=urn:btih: 提取，提取不到直接丢。
+    """
+    url = str(raw.get("url") or "").strip()
+    m = _BTIH_RE.search(url)
+    if not m:
+        return None
+    note = str(raw.get("note") or "").strip()
+    return {
+        "url": url,
+        "info_hash": m.group(1).lower(),
         "note": note,
         "datetime": str(raw.get("datetime") or ""),
         "source": str(raw.get("source") or ""),
